@@ -2,20 +2,17 @@
   "schema": 1,
   "software_name": "R1 BoardView",
   "target": "windows-x86_64",
-  "current_version": "0.0.0",
-  "latest_version": "0.3.0",
-  "release_date": "2026-12-22T07:11:27Z",
-  "changelog": "First public release: signed viewer updates, SHA-256 verification, and startup recovery.",
+  "current_version": "0.3.0",
+  "latest_version": "0.3.1",
+  "release_date": "2026-12-22T07:36:46Z",
+  "changelog": "new updrade",
   "updated_files": [
-    "BoardViewer.exe",
-    "THIRD_PARTY_NOTICES.md",
-    "licenses/pdfcraft/LICENSE-APACHE",
-    "licenses/pdfcraft/LICENSE-MIT"
+    "BoardViewer.exe"
   ],
   "deleted_files": [],
   "files": {
     "BoardViewer.exe": {
-      "sha256": "4158c469c803812b2f63616503c80836b5e9a16db4e58f76b5702e6674e02122",
+      "sha256": "28075223d54837dc9182e0f415f2a48490677ab6af8a98360a67eb02180234c1",
       "bytes": 26339328
     },
     "THIRD_PARTY_NOTICES.md": {
