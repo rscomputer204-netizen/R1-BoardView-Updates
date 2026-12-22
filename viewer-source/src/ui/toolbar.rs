@@ -46,6 +46,7 @@ enum Pick {
 pub struct SearchCombo {
     pub text: String,
     popup: Option<PopupKind>,
+    menu_range: Option<egui::text::CCursorRange>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -59,6 +60,7 @@ impl SearchCombo {
     pub fn clear(&mut self) {
         self.text.clear();
         self.popup = None;
+        self.menu_range = None;
     }
 
     fn show(
@@ -77,12 +79,26 @@ impl SearchCombo {
             pos2(arrow.min.x - 4.0, rect.max.y),
         );
         let mut result = None;
+        let edit_id = Id::new((id, "text"));
+        // TextEdit moves its caret even on a secondary press. Preserve an
+        // existing selection so opening the clipboard menu doesn't erase it.
+        if enabled
+            && ui.rect_contains_pointer(edit_rect)
+            && ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Secondary))
+        {
+            self.popup = None;
+            self.menu_range = TextEdit::load_state(ui.ctx(), edit_id)
+                .filter(|_| ui.memory(|m| m.has_focus(edit_id)))
+                .and_then(|s| s.cursor.char_range())
+                .filter(|r| !r.is_empty());
+        }
         // Reserve the background slot first so the frame is painted *under* the
         // text edit; painting it afterwards hid the typed text and the hint.
         let background = ui.painter().add(egui::Shape::Noop);
         let edit = ui.put(
             edit_rect,
             TextEdit::singleline(&mut self.text)
+                .id(edit_id)
                 .frame(egui::Frame::NONE)
                 .hint_text(placeholder)
                 .text_color(Color32::WHITE)
@@ -123,6 +139,39 @@ impl SearchCombo {
         );
         if edit.changed() {
             self.popup = (!self.text.trim().is_empty()).then_some(PopupKind::Completer);
+        }
+        if enabled {
+            if edit.secondary_clicked() {
+                self.popup = None;
+                if self.menu_range.is_none() {
+                    self.menu_range =
+                        TextEdit::load_state(ui.ctx(), edit_id).and_then(|s| s.cursor.char_range());
+                }
+            }
+            edit.context_menu(|menu| {
+                menu.set_min_width(95.0);
+                if menu
+                    .add_enabled(!self.text.is_empty(), egui::Button::new("Copy"))
+                    .clicked()
+                {
+                    let copied = self
+                        .menu_range
+                        .filter(|r| !r.is_empty())
+                        .map_or(self.text.as_str(), |r| r.slice_str(&self.text));
+                    menu.ctx().copy_text(copied.to_owned());
+                    menu.close();
+                }
+                if menu.button("Paste").clicked() {
+                    menu.close();
+                    edit.request_focus();
+                    let mut state = TextEdit::load_state(menu.ctx(), edit_id).unwrap_or_default();
+                    state.cursor.set_char_range(self.menu_range);
+                    state.store(menu.ctx(), edit_id);
+                    // Use the same native clipboard and editing/undo path as Ctrl+V.
+                    menu.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                }
+            });
         }
         if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             self.popup = None;
@@ -628,6 +677,101 @@ fn separator(ui: &mut egui::Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mouse_clipboard_menu_targets_each_field_and_preserves_selection() {
+        use egui::text::{CCursor, CCursorRange};
+
+        for (target, from) in [(0, "U5"), (1, "V5")] {
+            let ctx = egui::Context::default();
+            let mut fields = [SearchCombo::default(), SearchCombo::default()];
+            fields[0].text = "αU5β".into();
+            fields[1].text = "αV5β".into();
+            let other = fields[1 - target].text.clone();
+            let names = ["toolbar-parts", "toolbar-nets"];
+            let items = vec!["αGNDβ".to_owned()];
+            let mut frame = |events: Vec<egui::Event>| {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            vec2(650.0, 360.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            for (i, combo) in fields.iter_mut().enumerate() {
+                                combo.show(ui, names[i], "Search", &items, true, None);
+                            }
+                        });
+                    },
+                );
+                out.textures_delta.clear();
+                out
+            };
+            frame(vec![]);
+            frame(vec![]);
+            let edit_id = Id::new((names[target], "text"));
+            let point = ctx.read_response(edit_id).unwrap().rect.center();
+            let pointer = |pos, button, pressed| egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            for command in ["Copy", "Paste"] {
+                ctx.memory_mut(|m| m.request_focus(edit_id));
+                let mut state = TextEdit::load_state(&ctx, edit_id).unwrap();
+                state
+                    .cursor
+                    .set_char_range(Some(CCursorRange::two(CCursor::new(1), CCursor::new(3))));
+                state.store(&ctx, edit_id);
+                frame(vec![egui::Event::PointerMoved(point)]);
+                frame(vec![pointer(point, egui::PointerButton::Secondary, true)]);
+                frame(vec![pointer(point, egui::PointerButton::Secondary, false)]);
+                let menu = frame(vec![]);
+                let at = menu
+                    .shapes
+                    .into_iter()
+                    .find_map(|s| match s.shape {
+                        egui::Shape::Text(t) if t.galley.job.text == command => {
+                            Some(t.visual_bounding_rect().center())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{command} missing for {} at {point:?}: {:?}",
+                            names[target],
+                            ctx.read_response(edit_id)
+                        )
+                    });
+                frame(vec![egui::Event::PointerMoved(at)]);
+                frame(vec![pointer(at, egui::PointerButton::Primary, true)]);
+                let reply = frame(vec![pointer(at, egui::PointerButton::Primary, false)]);
+                if command == "Copy" {
+                    assert!(
+                        reply.platform_output.commands.iter().any(
+                            |c| matches!(c, egui::OutputCommand::CopyText(text) if text == from)
+                        )
+                    );
+                } else {
+                    assert!(
+                        reply.viewport_output[&egui::ViewportId::ROOT]
+                            .commands
+                            .iter()
+                            .any(|c| matches!(c, egui::ViewportCommand::RequestPaste))
+                    );
+                    frame(vec![egui::Event::Paste("GND".into())]);
+                }
+            }
+            assert_eq!(fields[target].text, "αGNDβ");
+            assert!(fields[target].popup == Some(PopupKind::Completer));
+            assert_eq!(fields[1 - target].text, other);
+        }
+    }
 
     #[test]
     fn part_menu_preserves_repeated_nets_and_pin_names_in_natural_order() {
