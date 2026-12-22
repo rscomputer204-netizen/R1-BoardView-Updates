@@ -1,0 +1,3 @@
+[submodule "pdfcraft"]
+	path = viewer-source/vendor/pdfcraft
+	url = https://github.com/storytold/pdfcraft.git
