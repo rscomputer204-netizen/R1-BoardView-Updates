@@ -47,6 +47,8 @@ pub struct Home {
     offline_scan: u64,
     offline_problem: Option<String>,
     search: String,
+    downloaded_only: bool,
+    downloaded_search: String,
     local_search: String,
     pub show_local: bool,
     dir: PathBuf,
@@ -72,6 +74,8 @@ impl Default for Home {
             offline_scan: 0,
             offline_problem: None,
             search: String::new(),
+            downloaded_only: false,
+            downloaded_search: String::new(),
             local_search: String::new(),
             show_local: true,
             dir: client::library_dir(),
@@ -325,9 +329,14 @@ impl Home {
                 }
                 return;
             }
+            let (query, hint) = if self.downloaded_only {
+                (&mut self.downloaded_search, "Search downloaded models...")
+            } else {
+                (&mut self.search, "Search models...")
+            };
             ui.add(
-                TextEdit::singleline(&mut self.search)
-                    .hint_text("Search models...")
+                TextEdit::singleline(query)
+                    .hint_text(hint)
                     .desired_width(f32::INFINITY)
                     .margin(vec2(10.0, 7.0))
                     .background_color(hex(0x0d1114)),
@@ -336,12 +345,16 @@ impl Home {
             let list_height = (ui.available_height() - 30.0).max(40.0);
             #[cfg(test)]
             self.rows.clear();
+            let query = if self.downloaded_only { &self.downloaded_search } else { &self.search };
             let models: Vec<Model> = self
                 .catalog
                 .as_ref()
-                .map(|c| c.search(&self.search).into_iter().cloned().collect())
+                .map(|c| c.search(query).into_iter()
+                    .filter(|m| !self.downloaded_only || self.has_download(&m.id))
+                    .cloned().collect())
                 .unwrap_or_default();
             egui::ScrollArea::vertical()
+                .id_salt(("online-library-list", self.downloaded_only))
                 .max_height(list_height)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
@@ -352,6 +365,10 @@ impl Home {
                         ui.label(
                             egui::RichText::new(if catalog.models.is_empty() {
                                 "The library is empty for now."
+                            } else if self.downloaded_only && self.downloaded_search.trim().is_empty() {
+                                "No downloaded models yet. Choose Show all to browse the library."
+                            } else if self.downloaded_only {
+                                "No downloaded models match the search."
                             } else {
                                 "No model matches the search."
                             })
@@ -473,33 +490,59 @@ impl Home {
         action
     }
 
+    fn has_download(&self, id: &str) -> bool {
+        matches!(
+            self.status.get(id),
+            Some(LocalStatus::Downloaded | LocalStatus::UpdateAvailable)
+        )
+    }
+
     fn status_line(&mut self, ui: &mut egui::Ui) {
-        let (color, text) = if let Some((ok, text)) = &self.notice {
-            (if *ok { GREEN } else { RED }, text.clone())
-        } else if self.catalog.is_none() {
-            (
-                MUTED,
-                if self.fetching {
-                    "Loading the library...".into()
-                } else {
-                    String::new()
-                },
-            )
-        } else {
-            let count = self.catalog.as_ref().map_or(0, |c| c.models.len());
+        if let Some(catalog) = &self.catalog {
+            let count = catalog.models.len();
             let downloaded = self
                 .status
                 .values()
                 .filter(|s| **s != LocalStatus::NotDownloaded)
                 .count();
-            let mut text = format!("{count} model(s) · {downloaded} downloaded");
-            if self.offline {
-                text.push_str(" · offline (last saved list)");
-            }
-            (if self.offline { AMBER } else { MUTED }, text)
-        };
-        if !text.is_empty() {
-            ui.label(egui::RichText::new(text).font(semibold(11.5)).color(color));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("{count} model(s) ·"))
+                        .font(semibold(11.5))
+                        .color(MUTED),
+                );
+                let caption = egui::RichText::new(format!("{downloaded} downloaded"))
+                    .font(semibold(11.5))
+                    .color(NEON)
+                    .underline();
+                if ui
+                    .selectable_label(self.downloaded_only, caption)
+                    .on_hover_text(if self.downloaded_only {
+                        "Show all models"
+                    } else {
+                        "Show downloaded models only"
+                    })
+                    .clicked()
+                {
+                    self.downloaded_only = !self.downloaded_only;
+                    self.downloaded_search.clear();
+                }
+                if self.downloaded_only && ui.small_button("Show all").clicked() {
+                    self.downloaded_only = false;
+                }
+                if self.offline {
+                    ui.colored_label(AMBER, "offline (last saved list)");
+                }
+            });
+        } else if self.fetching {
+            ui.colored_label(MUTED, "Loading the library...");
+        }
+        if let Some((ok, message)) = &self.notice {
+            ui.label(
+                egui::RichText::new(message)
+                    .font(semibold(11.5))
+                    .color(if *ok { GREEN } else { RED }),
+            );
         }
     }
 
@@ -850,39 +893,95 @@ mod tests {
         assert!(home.downloads.is_empty());
     }
 
+    fn labels(ctx: &egui::Context, home: &mut Home) -> HashMap<String, egui::Pos2> {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1100.0, 700.0))),
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| {
+            home.show(ui, None, &[]);
+        })
+        .shapes
+        .into_iter()
+        .filter_map(|clipped| match clipped.shape {
+            egui::Shape::Text(shape) => Some((
+                shape.galley.job.text.clone(),
+                shape.visual_bounding_rect().center(),
+            )),
+            _ => None,
+        })
+        .collect::<HashMap<_, _>>()
+    }
+
+    #[test]
+    fn downloaded_count_toggles_the_online_list_without_downloading() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut home = Home {
+            show_local: false,
+            started: true,
+            offline_scan: 1,
+            ..Home::default()
+        };
+        let mut catalog = Catalog::new();
+        catalog.models = ["saved", "older", "remote"].map(model).to_vec();
+        home.catalog = Some(catalog);
+        home.status.insert("saved".into(), LocalStatus::Downloaded);
+        home.status
+            .insert("older".into(), LocalStatus::UpdateAvailable);
+        home.status
+            .insert("remote".into(), LocalStatus::NotDownloaded);
+        home.notice = Some((true, "Download finished".into()));
+        home.search = "remote".into();
+
+        let all = labels(&ctx, &mut home);
+        assert!(all.contains_key("Download finished"));
+        click(&ctx, &mut home, all["2 downloaded"]);
+        let filtered = labels(&ctx, &mut home);
+        assert!(filtered.contains_key("Show all"));
+        assert_eq!(
+            home.rows
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>(),
+            ["saved", "older"]
+        );
+        home.downloaded_search = "older".into();
+        let searched = labels(&ctx, &mut home);
+        assert_eq!(home.rows.len(), 1);
+        assert_eq!(home.rows[0].0, "older");
+        click(&ctx, &mut home, searched["2 downloaded"]);
+        assert!(!home.downloaded_only && !home.show_local);
+        assert_eq!(home.search, "remote");
+        assert_eq!(home.rows[0].0, "remote");
+
+        home.status.clear();
+        let empty = labels(&ctx, &mut home);
+        click(&ctx, &mut home, empty["0 downloaded"]);
+        let filtered = labels(&ctx, &mut home);
+        assert!(home.downloaded_only && home.rows.is_empty());
+        assert!(
+            filtered
+                .contains_key("No downloaded models yet. Choose Show all to browse the library.")
+        );
+        click(&ctx, &mut home, filtered["Show all"]);
+        assert!(!home.downloaded_only && home.downloads.is_empty());
+    }
+
     #[test]
     fn startup_opens_local_and_switching_scopes_the_file_button_and_search() {
         let ctx = egui::Context::default();
         theme::apply(&ctx);
         let mut home = Home::default();
-        let labels = |home: &mut Home| {
-            let input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1100.0, 700.0))),
-                ..Default::default()
-            };
-            ctx.run_ui(input, |ui| {
-                home.show(ui, None, &[]);
-            })
-            .shapes
-            .into_iter()
-            .filter_map(|clipped| match clipped.shape {
-                egui::Shape::Text(shape) => Some((
-                    shape.galley.job.text.clone(),
-                    shape.visual_bounding_rect().center(),
-                )),
-                _ => None,
-            })
-            .collect::<HashMap<_, _>>()
-        };
-        let local = labels(&mut home);
+        let local = labels(&ctx, &mut home);
         assert!(home.show_local && local.contains_key("Open File..."));
         assert!(local.contains_key("Search local files or folders..."));
         click(&ctx, &mut home, local["Online Library"]);
-        let online = labels(&mut home);
+        let online = labels(&ctx, &mut home);
         assert!(!home.show_local && !online.contains_key("Open File..."));
         assert!(online.contains_key("Search models..."));
         click(&ctx, &mut home, online["Offline Library"]);
-        let local_again = labels(&mut home);
+        let local_again = labels(&ctx, &mut home);
         assert!(local_again.contains_key("Open File..."));
         assert!(local_again.contains_key("Search local files or folders..."));
     }

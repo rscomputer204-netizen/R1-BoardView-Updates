@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const ERROR_RETRY: Duration = Duration::from_secs(2 * 60);
+const SUCCESS_NOTICE: Duration = Duration::from_secs(2);
 
 enum Event {
     Checked(Result<Release, String>),
@@ -25,7 +26,8 @@ pub struct UpdateUi {
     remote_version: Option<String>,
     announced: Option<String>,
     check_failed: bool,
-    staged: bool,
+    // Set only after install() has verified the files and committed activation.
+    close_at: Option<Instant>,
     install_failed: bool,
     progress: Option<Arc<Mutex<InstallProgress>>>,
 }
@@ -49,7 +51,7 @@ impl UpdateUi {
         }
     }
     fn wait_until_check(&self, now: Instant) -> Option<Duration> {
-        if self.rx.is_some() || self.staged {
+        if self.rx.is_some() || self.close_at.is_some() {
             return None;
         }
         Some(
@@ -69,7 +71,7 @@ impl UpdateUi {
     }
 
     fn check(&mut self, ctx: &Context) {
-        if self.rx.is_some() || self.staged {
+        if self.rx.is_some() || self.close_at.is_some() {
             return;
         }
         self.checking = true;
@@ -80,6 +82,15 @@ impl UpdateUi {
     }
 
     pub fn tick(&mut self, ctx: &Context) {
+        if let Some(deadline) = self.close_at {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
+            } else {
+                ctx.request_repaint_after(remaining);
+            }
+            return;
+        }
         if !cfg!(test)
             && let Some(wait) = self.wait_until_check(Instant::now())
         {
@@ -136,8 +147,10 @@ impl UpdateUi {
             }
             Event::Installed(Ok(())) => {
                 self.progress = None;
-                self.staged = true;
-                self.status = "Update verified and installed. Close BoardViewer and reopen it from your usual shortcut.".into();
+                self.open = true; // Also show completion when the user chose Hide.
+                self.close_at = Some(Instant::now() + SUCCESS_NOTICE);
+                ctx.request_repaint();
+                ctx.request_repaint_after(SUCCESS_NOTICE);
             }
             Event::Installed(Err(e)) => {
                 self.progress = None;
@@ -155,7 +168,7 @@ impl UpdateUi {
     /// Deterministic layout preview for the viewer's opt-in native snapshot harness.
     pub fn preview_transfer(&mut self) {
         self.open = true;
-        self.staged = false;
+        self.close_at = None;
         self.check_failed = false;
         self.install_failed = false;
         self.checking = false;
@@ -173,8 +186,8 @@ impl UpdateUi {
     pub fn button(&mut self, ui: &mut Ui) {
         let caption = if let Some(progress) = &self.progress {
             format!("Updating · {}%", progress.lock().unwrap().percent())
-        } else if self.staged {
-            "Update ready".to_owned()
+        } else if self.close_at.is_some() {
+            "Update successful".to_owned()
         } else if self.checking {
             "Checking for updates...".to_owned()
         } else if self.available.is_some() {
@@ -210,7 +223,7 @@ impl UpdateUi {
         let Some(release) = self.available.clone() else {
             return;
         };
-        if self.rx.is_some() || self.staged {
+        if self.rx.is_some() || self.close_at.is_some() {
             return;
         }
         let latest = Arc::new(Mutex::new(InstallProgress::Preparing));
@@ -260,14 +273,29 @@ impl UpdateUi {
     }
 
     pub fn dialog(&mut self, ctx: &Context) {
+        if self.close_at.is_some() {
+            egui::Modal::new(egui::Id::new("update-success"))
+                .frame(
+                    Frame::NONE
+                        .fill(theme::DIALOG)
+                        .stroke(Stroke::new(1.0, theme::TEAL))
+                        .corner_radius(10)
+                        .inner_margin(Margin::same(16)),
+                )
+                .show(ctx, |ui| {
+                    ui.set_width(230.0);
+                    Self::meter(ui, "Update successful", 100, None);
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Closing automatically…").color(theme::MUTED));
+                });
+            return;
+        }
         if !self.open {
             return;
         }
         let progress = self.progress.as_ref().map(|p| *p.lock().unwrap());
         let error = self.install_failed || self.check_failed;
-        let title = if self.staged {
-            "Update ready"
-        } else if progress.is_some() {
+        let title = if progress.is_some() {
             "Updating BoardViewer"
         } else if self.checking {
             "Checking for updates"
@@ -307,17 +335,14 @@ impl UpdateUi {
                     .map(|r| r.manifest.latest_version.as_str())
                     .or(self.remote_version.as_deref());
                 let version_line = match version {
-                    Some(v) if self.available.is_some() || self.staged || progress.is_some() => {
+                    Some(v) if self.available.is_some() || progress.is_some() => {
                         format!("v{}  →  v{v}", updates::VERSION)
                     }
                     _ => format!("Installed  ·  v{}", updates::VERSION),
                 };
                 ui.label(RichText::new(version_line).color(theme::MUTED));
                 ui.add_space(9.0);
-                if self.staged {
-                    Self::meter(ui, "Verified and installed", 100, None);
-                    ui.label("Reopen BoardViewer to use this version.");
-                } else if let Some(p) = progress {
+                if let Some(p) = progress {
                     let (label, size) = match p {
                         InstallProgress::Preparing => ("Preparing files", None),
                         InstallProgress::Downloading { received, total } => {
@@ -342,6 +367,10 @@ impl UpdateUi {
                         ui.label(&self.status);
                     });
                 } else if let Some(r) = &self.available {
+                    ui.label(
+                        RichText::new("BoardViewer will close after installation.")
+                            .color(theme::MUTED),
+                    );
                     egui::CollapsingHeader::new("What's new")
                         .id_salt(("release-notes", &r.manifest.latest_version))
                         .default_open(false)
@@ -358,7 +387,7 @@ impl UpdateUi {
                 ui.add_space(5.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let idle = self.rx.is_none();
-                    if self.staged || progress.is_some() || self.checking {
+                    if progress.is_some() || self.checking {
                         let label = if progress.is_some() { "Hide" } else { "Close" };
                         if theme::outline_button(ui, label).clicked() {
                             self.open = false;
@@ -435,7 +464,7 @@ mod tests {
         ui.rx = Some(receiver);
         assert_eq!(ui.wait_until_check(now + CHECK_INTERVAL), None);
         ui.rx = None;
-        ui.staged = true;
+        ui.close_at = Some(now + SUCCESS_NOTICE);
         assert_eq!(ui.wait_until_check(now + CHECK_INTERVAL), None);
     }
 
@@ -450,7 +479,7 @@ mod tests {
         };
         let before = Instant::now();
         ui.tick(&Context::default());
-        assert!(ui.rx.is_none() && !ui.checking && !ui.staged);
+        assert!(ui.rx.is_none() && !ui.checking && ui.close_at.is_none());
         let due = ui.next_check.unwrap();
         assert!(due >= before + ERROR_RETRY && due <= Instant::now() + ERROR_RETRY);
     }
@@ -471,9 +500,50 @@ mod tests {
             }))
             .unwrap();
             ui.tick(&Context::default());
-            assert_eq!(ui.staged, success);
+            assert_eq!(ui.close_at.is_some(), success);
             assert_eq!(ui.install_failed, !success);
             assert!(ui.progress.is_none() && ui.rx.is_none());
         }
+    }
+
+    #[test]
+    fn successful_install_shows_notice_then_closes_root_even_if_download_was_hidden() {
+        let ctx = Context::default();
+        theme::apply(&ctx);
+        let (tx, rx) = channel();
+        let mut ui = UpdateUi {
+            rx: Some(rx),
+            open: false,
+            ..Default::default()
+        };
+        let frame = |ui: &mut UpdateUi| {
+            ctx.run_ui(Default::default(), |_| {
+                ui.tick(&ctx);
+                ui.dialog(&ctx);
+            })
+        };
+        let closes_viewer = |out: &egui::FullOutput| {
+            out.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .iter()
+                .any(|cmd| matches!(cmd, egui::ViewportCommand::Close))
+        };
+        // There is no shutdown while files are being verified or on a failed install.
+        assert!(!closes_viewer(&frame(&mut ui)));
+        tx.send(Event::Installed(Err("verification failed".into())))
+            .unwrap();
+        assert!(!closes_viewer(&frame(&mut ui)));
+        assert!(ui.close_at.is_none());
+
+        let (tx, rx) = channel();
+        ui.rx = Some(rx);
+        tx.send(Event::Installed(Ok(()))).unwrap();
+        let before = Instant::now();
+        assert!(!closes_viewer(&frame(&mut ui)));
+        assert!(ui.open);
+        assert!(ui.close_at.unwrap() >= before + SUCCESS_NOTICE);
+        // Advance the deadline without sleeping and without user input.
+        ui.close_at = Some(Instant::now());
+        assert!(closes_viewer(&frame(&mut ui)));
     }
 }
