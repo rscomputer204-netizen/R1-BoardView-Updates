@@ -545,7 +545,11 @@ impl BoardViewerApp {
         self.save_recents();
     }
 
-    fn set_title(&self, ctx: &Context, title: String) {
+    fn set_title(&self, ctx: &Context, document: Option<&str>) {
+        let title = match document {
+            Some(name) => format!("{} - {name}", crate::DISPLAY_NAME),
+            None => crate::DISPLAY_NAME.to_owned(),
+        };
         ctx.send_viewport_cmd(ViewportCommand::Title(title));
     }
 
@@ -624,7 +628,7 @@ impl BoardViewerApp {
             );
         }
         let name = tab.name();
-        self.set_title(ctx, format!("BoardViewer - {name}"));
+        self.set_title(ctx, Some(&name));
         ctx.request_repaint();
     }
 
@@ -851,7 +855,7 @@ impl BoardViewerApp {
         }
         if self.tabs.is_empty() {
             self.current = 0;
-            self.set_title(ctx, "BoardViewer".into());
+            self.set_title(ctx, None);
             self.status.info = "Ready".into();
         }
     }

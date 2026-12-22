@@ -5,8 +5,8 @@ fn main() {
         let mut resource = winresource::WindowsResource::new();
         resource
             .set_icon("assets/icon.ico")
-            .set("ProductName", "BoardViewer")
-            .set("FileDescription", "BoardViewer - R1 IT LAB")
+            .set("ProductName", "R1 BoardViewer")
+            .set("FileDescription", "R1 BoardViewer - R1 IT LAB")
             .set("CompanyName", "R1 IT LAB")
             .set("LegalCopyright", "R1 IT LAB")
             .set("OriginalFilename", "BoardViewer.exe");

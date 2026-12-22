@@ -13,6 +13,8 @@ use std::process::ExitCode;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+const DISPLAY_NAME: &str = "R1 BoardViewer";
+
 #[derive(Default)]
 struct Launch {
     board: Option<PathBuf>,
@@ -152,7 +154,7 @@ fn start(options: &Launch, renderer: Renderer, initialized: &Cell<bool>) -> Resu
     .ok()
     .map(|i| i.into_rgba8());
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("BoardViewer")
+        .with_title(DISPLAY_NAME)
         .with_inner_size([1100.0, 720.0])
         .with_min_inner_size([760.0, 480.0])
         .with_drag_and_drop(true);
@@ -240,7 +242,7 @@ fn main() -> ExitCode {
             eprintln!("{error}");
             if interactive {
                 rfd::MessageDialog::new()
-                    .set_title("BoardViewer could not start")
+                    .set_title(format!("{DISPLAY_NAME} could not start"))
                     .set_level(rfd::MessageLevel::Error)
                     .set_description(error)
                     .show();
