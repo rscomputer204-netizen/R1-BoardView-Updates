@@ -828,12 +828,12 @@ impl BoardViewerApp {
     }
 
     fn browse(&mut self, ctx: &Context) {
+        // Use one combined filter: a remembered Windows file-type choice must
+        // never put this entry point back into board-only (or PDF-only) mode.
         let supported: Vec<_> = OPEN_FILTER.iter().copied().chain(["pdf"]).collect();
         let dialog = rfd::FileDialog::new()
-            .set_title("Open a BoardView, a schematic PDF, or one of each (Ctrl+click)")
-            .add_filter("BoardView and schematic PDF", &supported)
-            .add_filter("BoardView only", OPEN_FILTER)
-            .add_filter("Schematic PDF only", &["pdf"]);
+            .set_title("Open BoardView + PDF  |  Ctrl+click to select both")
+            .add_filter("BoardView + PDF", &supported);
         if let Some(paths) = dialog.pick_files() {
             self.open_selection(ctx, paths);
         }
@@ -1041,6 +1041,7 @@ impl BoardViewerApp {
     pub fn qa_action(&mut self, ctx: &Context, action: &str) {
         let (name, value) = action.split_once(':').unwrap_or((action, ""));
         match name {
+            "update-progress-preview" => self.updates.preview_transfer(),
             "part" => self.apply_toolbar(ctx, ToolbarAction::PartSearched(value.into())),
             "net" => self.apply_toolbar(ctx, ToolbarAction::NetSearched(value.into())),
             "wire" => self.with_tab(|t| {

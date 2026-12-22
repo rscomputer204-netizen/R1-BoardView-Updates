@@ -1,6 +1,9 @@
-use boardviewer::updates::{self, Release};
+use super::theme;
+use boardviewer::updates::{self, InstallProgress, Release};
 use eframe::egui::{self, Context, Ui};
+use eframe::egui::{Align, Frame, Layout, Margin, RichText, Stroke, vec2};
 use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
@@ -23,6 +26,8 @@ pub struct UpdateUi {
     announced: Option<String>,
     check_failed: bool,
     staged: bool,
+    install_failed: bool,
+    progress: Option<Arc<Mutex<InstallProgress>>>,
 }
 
 impl UpdateUi {
@@ -68,6 +73,7 @@ impl UpdateUi {
             return;
         }
         self.checking = true;
+        self.install_failed = false;
         self.check_failed = false;
         self.status = "Checking the signed release channel...".into();
         self.task(ctx, || Event::Checked(updates::check()));
@@ -96,7 +102,8 @@ impl UpdateUi {
             Err(_) => {
                 self.rx = None;
                 self.checking = false;
-                self.check_failed = true;
+                self.install_failed = self.progress.take().is_some();
+                self.check_failed = !self.install_failed;
                 self.schedule(ctx, ERROR_RETRY);
                 self.status = "Update worker stopped. Please retry.".into();
                 return;
@@ -128,10 +135,13 @@ impl UpdateUi {
                 self.schedule(ctx, ERROR_RETRY);
             }
             Event::Installed(Ok(())) => {
+                self.progress = None;
                 self.staged = true;
                 self.status = "Update verified and installed. Close BoardViewer and reopen it from your usual shortcut.".into();
             }
             Event::Installed(Err(e)) => {
+                self.progress = None;
+                self.install_failed = true;
                 self.status = format!("Update not activated: {e}. The current viewer is unchanged.")
             }
         }
@@ -142,8 +152,28 @@ impl UpdateUi {
         ctx.request_repaint_after(delay);
     }
 
+    /// Deterministic layout preview for the viewer's opt-in native snapshot harness.
+    pub fn preview_transfer(&mut self) {
+        self.open = true;
+        self.staged = false;
+        self.check_failed = false;
+        self.install_failed = false;
+        self.checking = false;
+        self.rx = None;
+        self.available = None;
+        self.next_check = Some(Instant::now() + CHECK_INTERVAL);
+        let [major, minor, patch] = updates::version(updates::VERSION).expect("package version");
+        self.remote_version = Some(format!("{major}.{minor}.{}", patch.saturating_add(1)));
+        self.progress = Some(Arc::new(Mutex::new(InstallProgress::Downloading {
+            received: 16_120_000,
+            total: 26_000_000,
+        })));
+    }
+
     pub fn button(&mut self, ui: &mut Ui) {
-        let caption = if self.staged {
+        let caption = if let Some(progress) = &self.progress {
+            format!("Updating · {}%", progress.lock().unwrap().percent())
+        } else if self.staged {
             "Update ready".to_owned()
         } else if self.checking {
             "Checking for updates...".to_owned()
@@ -176,58 +206,193 @@ impl UpdateUi {
         }
     }
 
+    fn start_install(&mut self, ctx: &Context) {
+        let Some(release) = self.available.clone() else {
+            return;
+        };
+        if self.rx.is_some() || self.staged {
+            return;
+        }
+        let latest = Arc::new(Mutex::new(InstallProgress::Preparing));
+        self.progress = Some(latest.clone());
+        self.install_failed = false;
+        self.check_failed = false;
+        self.task(ctx, move || {
+            // Only the latest byte count is needed. tick() already schedules frames
+            // during worker operations; don't enqueue a GUI event for every chunk.
+            Event::Installed(updates::install(&release, |p| *latest.lock().unwrap() = p))
+        });
+    }
+
+    fn meter(ui: &mut Ui, label: &str, percent: u8, size: Option<(u64, u64)>) {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(label)
+                    .font(theme::semibold(13.0))
+                    .color(theme::TEXT),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!("{percent}%"))
+                        .font(theme::bold(16.0))
+                        .color(theme::CYAN),
+                );
+            });
+        });
+        ui.add_space(3.0);
+        ui.add(
+            egui::ProgressBar::new(percent as f32 / 100.0)
+                .desired_width(ui.available_width())
+                .desired_height(7.0)
+                .fill(theme::TEAL),
+        );
+        if let Some((done, total)) = size {
+            ui.label(
+                RichText::new(format!(
+                    "{:.1} / {:.1} MB",
+                    done as f64 / 1e6,
+                    total as f64 / 1e6
+                ))
+                .font(theme::regular(11.0))
+                .color(theme::MUTED),
+            );
+        }
+    }
+
     pub fn dialog(&mut self, ctx: &Context) {
         if !self.open {
             return;
         }
-        let modal = egui::Modal::new(egui::Id::new("viewer-software-update")).show(ctx, |ui| {
-            ui.set_max_width(475.0);
-            ui.heading("BoardViewer Update");
-            ui.label(format!("Installed version: {}", updates::VERSION));
-            if let Some(version) = &self.remote_version {
-                ui.label(format!("Latest verified release: {version}"));
-            }
-            ui.label(&self.status);
-            if self.rx.is_some() {
-                ui.spinner();
-            }
-            if let Some(release) = &self.available {
-                ui.separator();
-                ui.strong(format!(
-                    "Version {} · {}",
-                    release.manifest.latest_version, release.manifest.release_date
-                ));
-                egui::ScrollArea::vertical()
-                    .max_height(180.0)
-                    .show(ui, |ui| {
-                        ui.label(&release.manifest.changelog);
+        let progress = self.progress.as_ref().map(|p| *p.lock().unwrap());
+        let error = self.install_failed || self.check_failed;
+        let title = if self.staged {
+            "Update ready"
+        } else if progress.is_some() {
+            "Updating BoardViewer"
+        } else if self.checking {
+            "Checking for updates"
+        } else if self.install_failed {
+            "Update interrupted"
+        } else if self.check_failed {
+            "Could not check for updates"
+        } else if self.available.is_some() {
+            "Update available"
+        } else {
+            "Up to date"
+        };
+        let modal = egui::Modal::new(egui::Id::new("viewer-software-update"))
+            .frame(
+                Frame::NONE
+                    .fill(theme::DIALOG)
+                    .stroke(Stroke::new(1.0, theme::BUTTON_BORDER))
+                    .corner_radius(12)
+                    .inner_margin(Margin::same(18)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(350.0);
+                ui.label(
+                    RichText::new("BOARDVIEWER  /  SOFTWARE UPDATE")
+                        .font(theme::semibold(10.0))
+                        .color(theme::CYAN),
+                );
+                ui.add_space(3.0);
+                ui.label(
+                    RichText::new(title)
+                        .font(theme::bold(21.0))
+                        .color(theme::TEXT_BRIGHT),
+                );
+                let version = self
+                    .available
+                    .as_ref()
+                    .map(|r| r.manifest.latest_version.as_str())
+                    .or(self.remote_version.as_deref());
+                let version_line = match version {
+                    Some(v) if self.available.is_some() || self.staged || progress.is_some() => {
+                        format!("v{}  →  v{v}", updates::VERSION)
+                    }
+                    _ => format!("Installed  ·  v{}", updates::VERSION),
+                };
+                ui.label(RichText::new(version_line).color(theme::MUTED));
+                ui.add_space(9.0);
+                if self.staged {
+                    Self::meter(ui, "Verified and installed", 100, None);
+                    ui.label("Reopen BoardViewer to use this version.");
+                } else if let Some(p) = progress {
+                    let (label, size) = match p {
+                        InstallProgress::Preparing => ("Preparing files", None),
+                        InstallProgress::Downloading { received, total } => {
+                            ("Downloading", Some((received, total)))
+                        }
+                        InstallProgress::Verifying => ("Verifying files", None),
+                        InstallProgress::Installing => ("Finishing installation", None),
+                    };
+                    Self::meter(ui, label, p.percent(), size);
+                } else if self.checking {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Checking release channel...");
                     });
-            }
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
-                        self.rx.is_none() && !self.staged,
-                        egui::Button::new("Check again"),
-                    )
-                    .clicked()
-                {
-                    self.check(ctx);
+                } else if error {
+                    ui.label(if self.install_failed {
+                        "Your current version is unchanged."
+                    } else {
+                        "We'll retry automatically."
+                    });
+                    ui.collapsing("Error details", |ui| {
+                        ui.label(&self.status);
+                    });
+                } else if let Some(r) = &self.available {
+                    egui::CollapsingHeader::new("What's new")
+                        .id_salt(("release-notes", &r.manifest.latest_version))
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .max_height(110.0)
+                                .show(ui, |ui| {
+                                    ui.label(&r.manifest.changelog);
+                                });
+                        });
                 }
-                if !self.staged
-                    && self.available.is_some()
-                    && ui
-                        .add_enabled(self.rx.is_none(), egui::Button::new("Download & install"))
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(5.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let idle = self.rx.is_none();
+                    if self.staged || progress.is_some() || self.checking {
+                        let label = if progress.is_some() { "Hide" } else { "Close" };
+                        if theme::outline_button(ui, label).clicked() {
+                            self.open = false;
+                        }
+                    } else {
+                        if self.available.is_some() {
+                            let label = if self.install_failed {
+                                "Retry update"
+                            } else {
+                                "Update now"
+                            };
+                            if theme::text_button(ui, label, vec2(112.0, 30.0), true, idle)
+                                .clicked()
+                            {
+                                self.start_install(ctx);
+                            }
+                        } else if theme::outline_button(ui, "Check again").clicked() {
+                            self.check(ctx);
+                        }
+                        if theme::outline_button(
+                            ui,
+                            if self.available.is_some() {
+                                "Later"
+                            } else {
+                                "Close"
+                            },
+                        )
                         .clicked()
-                {
-                    let release = self.available.clone().unwrap();
-                    self.status = "Downloading and verifying release files...".into();
-                    self.task(ctx, move || Event::Installed(updates::install(&release)));
-                }
-                if ui.button("Close").clicked() {
-                    self.open = false;
-                }
+                        {
+                            self.open = false;
+                        }
+                    }
+                });
             });
-        });
         if modal.should_close() {
             self.open = false;
         }
@@ -288,5 +453,27 @@ mod tests {
         assert!(ui.rx.is_none() && !ui.checking && !ui.staged);
         let due = ui.next_check.unwrap();
         assert!(due >= before + ERROR_RETRY && due <= Instant::now() + ERROR_RETRY);
+    }
+
+    #[test]
+    fn only_success_reports_completion_and_failure_allows_retry() {
+        for success in [false, true] {
+            let (tx, rx) = channel();
+            let mut ui = UpdateUi {
+                rx: Some(rx),
+                progress: Some(Arc::new(Mutex::new(InstallProgress::Verifying))),
+                ..UpdateUi::default()
+            };
+            tx.send(Event::Installed(if success {
+                Ok(())
+            } else {
+                Err("hash mismatch".into())
+            }))
+            .unwrap();
+            ui.tick(&Context::default());
+            assert_eq!(ui.staged, success);
+            assert_eq!(ui.install_failed, !success);
+            assert!(ui.progress.is_none() && ui.rx.is_none());
+        }
     }
 }

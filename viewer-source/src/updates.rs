@@ -158,23 +158,81 @@ pub struct Release {
     raw: Vec<u8>,
     signature: Vec<u8>,
 }
-fn get(url: &str, limit: u64) -> Result<Vec<u8>> {
-    let mut r = agent()
+fn response(url: &str) -> Result<ureq::http::Response<ureq::Body>> {
+    let r = agent()
         .get(url)
         .header("Cache-Control", "no-cache")
         .call()
         .map_err(|e| e.to_string())?;
     if r.status().as_u16() != 200 {
         return Err(format!(
-            "GitHub HTTP {}. Check the network, public updates repository and published release.",
+            "GitHub HTTP {}. Check the network or try again later.",
             r.status()
         ));
     }
-    r.body_mut()
+    Ok(r)
+}
+
+fn get(url: &str, limit: u64) -> Result<Vec<u8>> {
+    response(url)?
+        .body_mut()
         .with_config()
         .limit(limit)
         .read_to_vec()
         .map_err(|e| e.to_string())
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InstallProgress {
+    #[default]
+    Preparing,
+    Downloading {
+        received: u64,
+        total: u64,
+    },
+    Verifying,
+    Installing,
+}
+
+impl InstallProgress {
+    /// 100% is reserved for successful activation, not the last network packet.
+    pub fn percent(self) -> u8 {
+        match self {
+            Self::Preparing | Self::Downloading { total: 0, .. } => 0,
+            Self::Downloading { received, total } => {
+                ((100u128 * received as u128 / total as u128).min(99)) as u8
+            }
+            Self::Verifying | Self::Installing => 99,
+        }
+    }
+}
+
+fn copy_download(
+    mut reader: impl Read,
+    mut out: impl Write,
+    size: u64,
+    report: &mut dyn FnMut(u64),
+) -> Result<()> {
+    let mut received = 0u64;
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("Download interrupted: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        received += n as u64;
+        if received > size {
+            return Err("Download exceeds signed size".into());
+        }
+        out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+        report(received);
+    }
+    if received != size {
+        return Err("Incomplete download".into());
+    }
+    Ok(())
 }
 fn raw_url(commit: &str, name: &str) -> String {
     format!("https://raw.githubusercontent.com/{REPO}/{commit}/{name}")
@@ -270,17 +328,26 @@ fn activate(root: &Path, state: &Active) -> Result<()> {
 }
 /// Stage in a fresh same-volume directory. Neither an interrupted download nor a
 /// failed verification touches the current program or its last activation record.
-pub fn install(release: &Release) -> Result<()> {
+pub fn install(release: &Release, progress: impl FnMut(InstallProgress)) -> Result<()> {
     let root = cache()?;
     let running = std::env::current_exe().map_err(|e| e.to_string())?;
-    stage_release(&root, &running, VERSION, release, |name, info| {
-        get(
-            &raw_url(&release.commit, &format!("release/{name}")),
-            info.bytes,
-        )
-    })
+    stage_with_progress(
+        &root,
+        &running,
+        VERSION,
+        release,
+        progress,
+        |name, info, target, report| {
+            let url = raw_url(&release.commit, &format!("release/{name}"));
+            let mut res = response(&url)?;
+            let reader = res.body_mut().with_config().limit(info.bytes + 1).reader();
+            let out = fs::File::create(target).map_err(|e| e.to_string())?;
+            copy_download(reader, out, info.bytes, report)
+        },
+    )
 }
 
+#[cfg(test)]
 fn stage_release(
     root: &Path,
     running: &Path,
@@ -288,6 +355,29 @@ fn stage_release(
     release: &Release,
     mut fetch: impl FnMut(&str, &FileInfo) -> Result<Vec<u8>>,
 ) -> Result<()> {
+    stage_with_progress(
+        root,
+        running,
+        installed_version,
+        release,
+        |_| {},
+        |name, info, target, report| {
+            let bytes = fetch(name, info)?;
+            let out = fs::File::create(target).map_err(|e| e.to_string())?;
+            copy_download(bytes.as_slice(), out, info.bytes, report)
+        },
+    )
+}
+
+fn stage_with_progress(
+    root: &Path,
+    running: &Path,
+    installed_version: &str,
+    release: &Release,
+    mut progress: impl FnMut(InstallProgress),
+    mut fetch: impl FnMut(&str, &FileInfo, &Path, &mut dyn FnMut(u64)) -> Result<()>,
+) -> Result<()> {
+    progress(InstallProgress::Preparing);
     fs::create_dir_all(root).map_err(|e| e.to_string())?;
     let m = verify_signed(&release.raw, &release.signature)?;
     if version(&m.latest_version)? <= version(installed_version)? {
@@ -305,6 +395,7 @@ fn stage_release(
     let dest = root.join(&id);
     if !dest.exists() {
         let stage = tempfile::tempdir_in(&root).map_err(|e| e.to_string())?;
+        let mut missing = Vec::new();
         for (name, info) in &m.files {
             let target = stage.path().join(name);
             fs::create_dir_all(target.parent().unwrap()).map_err(|e| e.to_string())?;
@@ -314,23 +405,36 @@ fn stage_release(
                 running.parent().unwrap().join(name)
             };
             if verified(&local, info).is_ok() {
-                fs::copy(local, &target).map_err(|e| e.to_string())?;
+                fs::copy(local, target).map_err(|e| e.to_string())?;
             } else {
-                let bytes = fetch(name, info)?;
-                if bytes.len() as u64 != info.bytes || sha256_hex(&bytes) != info.sha256 {
-                    return Err(format!("Downloaded file failed verification: {name}"));
-                }
-                fs::write(&target, bytes).map_err(|e| e.to_string())?;
+                missing.push((name, info, target));
             }
-            verified(&target, info)?;
         }
+        let total: u64 = missing.iter().map(|(_, info, _)| info.bytes).sum();
+        let mut completed = 0;
+        for (name, info, target) in missing {
+            progress(InstallProgress::Downloading {
+                received: completed,
+                total,
+            });
+            fetch(name, info, &target, &mut |n| {
+                progress(InstallProgress::Downloading {
+                    received: completed + n,
+                    total,
+                })
+            })?;
+            completed += info.bytes;
+        }
+        progress(InstallProgress::Verifying);
         fs::write(stage.path().join(META), &release.raw)
             .and_then(|_| fs::write(stage.path().join(SIG), &release.signature))
             .map_err(|e| e.to_string())?;
         verify_dir(stage.path(), &id)?;
         fs::rename(stage.path(), &dest).map_err(|e| e.to_string())?;
     }
+    progress(InstallProgress::Verifying);
     verify_dir(&dest, &id)?;
+    progress(InstallProgress::Installing);
     if old.as_ref().is_some_and(|a| a.current == id) {
         return Ok(());
     }
@@ -421,6 +525,37 @@ pub fn acknowledge_frame() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streamed_bytes_drive_progress_and_never_claim_activation() {
+        let bytes = vec![0x42; 250_000];
+        let mut output = Vec::new();
+        let mut reports = Vec::new();
+        copy_download(
+            bytes.as_slice(),
+            &mut output,
+            bytes.len() as u64,
+            &mut |n| reports.push(n),
+        )
+        .unwrap();
+        assert_eq!(output, bytes);
+        assert!(reports.len() > 1 && reports.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(reports.last(), Some(&250_000));
+        for (received, expected) in [(0, 0), (62_500, 25), (125_000, 50), (250_000, 99)] {
+            assert_eq!(
+                InstallProgress::Downloading {
+                    received,
+                    total: 250_000
+                }
+                .percent(),
+                expected
+            );
+        }
+        assert_eq!(InstallProgress::Verifying.percent(), 99);
+        assert_eq!(InstallProgress::Installing.percent(), 99);
+        assert!(copy_download(&b"abc"[..], Vec::new(), 4, &mut |_| {}).is_err());
+        assert!(copy_download(&b"abc"[..], Vec::new(), 2, &mut |_| {}).is_err());
+    }
 
     #[test]
     fn validates_release_versions_and_ids() {

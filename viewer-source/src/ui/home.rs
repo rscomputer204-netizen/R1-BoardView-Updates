@@ -311,7 +311,9 @@ impl Home {
                 }
                 if self.show_local {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if theme::outline_button(ui, "Open File...").clicked() {
+                        if theme::outline_button(ui, "Open File...")
+                            .on_hover_text("Open a board or PDF. Ctrl+click one of each to open them together.")
+                            .clicked() {
                             action = Some(HomeAction::Browse);
                         }
                     });
