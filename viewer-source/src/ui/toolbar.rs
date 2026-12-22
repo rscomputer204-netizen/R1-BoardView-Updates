@@ -55,6 +55,58 @@ enum PopupKind {
     List,
 }
 
+/// Called only while a clipboard menu is visible. Keep no clipboard content:
+/// a Unicode text handle containing only its terminating NUL isn't pasteable.
+fn clipboard_has_text(ctx: &egui::Context) -> bool {
+    use windows_sys::Win32::System::{
+        DataExchange::{
+            CloseClipboard, GetClipboardData, GetClipboardSequenceNumber,
+            IsClipboardFormatAvailable, OpenClipboard,
+        },
+        Memory::{GlobalLock, GlobalSize, GlobalUnlock},
+    };
+    const CF_UNICODETEXT: u32 = 13;
+    let cache = Id::new("toolbar-clipboard-availability");
+    let sequence = unsafe { GetClipboardSequenceNumber() };
+    ctx.request_repaint_after(std::time::Duration::from_millis(250));
+    if sequence != 0
+        && let Some((saved, available)) = ctx.data(|d| d.get_temp::<(u32, bool)>(cache))
+        && saved == sequence
+    {
+        return available;
+    }
+
+    let available = unsafe {
+        if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 {
+            false
+        } else {
+            if OpenClipboard(std::ptr::null_mut()) == 0 {
+                return false;
+            } // busy; retry next frame
+            let data = GetClipboardData(CF_UNICODETEXT);
+            let value = if data.is_null() || GlobalSize(data) < 2 {
+                None
+            } else {
+                let ptr = GlobalLock(data).cast::<u16>();
+                if ptr.is_null() {
+                    None
+                } else {
+                    let nonempty = ptr.read_unaligned() != 0;
+                    GlobalUnlock(data);
+                    Some(nonempty)
+                }
+            };
+            CloseClipboard();
+            let Some(nonempty) = value else {
+                return false;
+            };
+            nonempty
+        }
+    };
+    ctx.data_mut(|d| d.insert_temp(cache, (sequence, available)));
+    available
+}
+
 impl SearchCombo {
     /// Empty the box and close its list.
     pub fn clear(&mut self) {
@@ -71,6 +123,7 @@ impl SearchCombo {
         items: &[String],
         enabled: bool,
         part_menu: Option<&PartMenu>,
+        paste_available: impl FnOnce(&egui::Context) -> bool,
     ) -> Option<Pick> {
         let (rect, _) = ui.allocate_exact_size(vec2(180.0, 27.0), Sense::hover());
         let arrow = Rect::from_min_max(pos2(rect.max.x - 21.0, rect.min.y), rect.max);
@@ -161,7 +214,11 @@ impl SearchCombo {
                     menu.ctx().copy_text(copied.to_owned());
                     menu.close();
                 }
-                if menu.button("Paste").clicked() {
+                if menu
+                    .add_enabled(paste_available(menu.ctx()), egui::Button::new("Paste"))
+                    .on_disabled_hover_text("No text to paste")
+                    .clicked()
+                {
                     menu.close();
                     edit.request_focus();
                     let mut state = TextEdit::load_state(menu.ctx(), edit_id).unwrap_or_default();
@@ -588,6 +645,7 @@ impl Toolbar {
             part_names,
             active,
             None,
+            clipboard_has_text,
         ) {
             actions.push(ToolbarAction::PartSearched(text));
         }
@@ -609,6 +667,7 @@ impl Toolbar {
             net_names,
             active,
             self.part_menu.as_ref(),
+            clipboard_has_text,
         ) {
             actions.push(match pick {
                 Pick::Name(text) => ToolbarAction::NetSearched(text),
@@ -690,6 +749,9 @@ mod tests {
             let other = fields[1 - target].text.clone();
             let names = ["toolbar-parts", "toolbar-nets"];
             let items = vec!["αGNDβ".to_owned()];
+            // Model an initially empty system clipboard; no test reads or
+            // modifies the Windows user's real clipboard.
+            let clipboard_ready = std::cell::Cell::new(false);
             let mut frame = |events: Vec<egui::Event>| {
                 let mut out = ctx.run_ui(
                     egui::RawInput {
@@ -703,7 +765,9 @@ mod tests {
                     |ui| {
                         ui.horizontal(|ui| {
                             for (i, combo) in fields.iter_mut().enumerate() {
-                                combo.show(ui, names[i], "Search", &items, true, None);
+                                combo.show(ui, names[i], "Search", &items, true, None, |_| {
+                                    clipboard_ready.get()
+                                });
                             }
                         });
                     },
@@ -721,7 +785,8 @@ mod tests {
                 pressed,
                 modifiers: egui::Modifiers::NONE,
             };
-            for command in ["Copy", "Paste"] {
+            for (command, available) in [("Paste", false), ("Copy", false), ("Paste", true)] {
+                clipboard_ready.set(false);
                 ctx.memory_mut(|m| m.request_focus(edit_id));
                 let mut state = TextEdit::load_state(&ctx, edit_id).unwrap();
                 state
@@ -731,6 +796,8 @@ mod tests {
                 frame(vec![egui::Event::PointerMoved(point)]);
                 frame(vec![pointer(point, egui::PointerButton::Secondary, true)]);
                 frame(vec![pointer(point, egui::PointerButton::Secondary, false)]);
+                // Text can be copied by a different app while the menu is open.
+                clipboard_ready.set(available);
                 let menu = frame(vec![]);
                 let at = menu
                     .shapes
@@ -758,13 +825,20 @@ mod tests {
                         )
                     );
                 } else {
-                    assert!(
+                    assert_eq!(
                         reply.viewport_output[&egui::ViewportId::ROOT]
                             .commands
                             .iter()
-                            .any(|c| matches!(c, egui::ViewportCommand::RequestPaste))
+                            .any(|c| matches!(c, egui::ViewportCommand::RequestPaste)),
+                        available
                     );
-                    frame(vec![egui::Event::Paste("GND".into())]);
+                    if available {
+                        frame(vec![egui::Event::Paste("GND".into())]);
+                    } else {
+                        // Dismiss a still-open disabled menu before the next operation.
+                        egui::Popup::close_all(&ctx);
+                        frame(vec![]);
+                    }
                 }
             }
             assert_eq!(fields[target].text, "αGNDβ");
@@ -819,7 +893,7 @@ mod tests {
         let _ = ctx.run_ui(input, |ui| {
             field = ui.available_rect_before_wrap();
             if let Some(Pick::Name(name)) =
-                combo.show(ui, "test-combo", "Search", items, true, None)
+                combo.show(ui, "test-combo", "Search", items, true, None, |_| false)
             {
                 picked = Some(name);
             }

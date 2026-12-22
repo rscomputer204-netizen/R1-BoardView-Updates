@@ -2,18 +2,18 @@
   "schema": 1,
   "software_name": "R1 BoardView",
   "target": "windows-x86_64",
-  "current_version": "0.3.11",
-  "latest_version": "0.3.12",
-  "release_date": "2026-12-22T14:10:46Z",
-  "changelog": "jfgcfcgf",
+  "current_version": "0.3.12",
+  "latest_version": "0.3.13",
+  "release_date": "2026-12-22T14:46:06Z",
+  "changelog": "Parts and Nets now enable Paste only when the Windows clipboard contains text. Text copied from another application is supported.",
   "updated_files": [
     "BoardViewer.exe"
   ],
   "deleted_files": [],
   "files": {
     "BoardViewer.exe": {
-      "sha256": "ff4f1bc20f717c3f083819d84f744446f18da4e2e99abadfe7ba75e05db2f364",
-      "bytes": 26535936
+      "sha256": "19a41d394abf20357ce687aba07c4194d6ff5b524fb0168b2f9a21e1f1fd2894",
+      "bytes": 26537984
     },
     "THIRD_PARTY_NOTICES.md": {
       "sha256": "8e287690c554cfb9fb22c9b304a2a70ca1817015b9d34f4b218cd13c4e6b61c5",

@@ -1,6 +1,6 @@
 [package]
 name = "boardviewer"
-version = "0.3.12"
+version = "0.3.13"
 edition = "2024"
 default-run = "boardviewer"
 description = "R1 IT LAB BoardViewer"
@@ -26,6 +26,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security_Cryptography",
     "Win32_System_Memory",
+    "Win32_System_DataExchange",
     "Win32_Storage_FileSystem",
 ] }
 
