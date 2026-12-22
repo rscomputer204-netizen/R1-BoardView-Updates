@@ -10,7 +10,7 @@ use crate::ui::theme::{self, BORDER, CYAN, MUTED, NEON, WINDOW, bold, hex, regul
 use crate::ui::toolbar::{Toolbar, ToolbarAction};
 use boardviewer::document::Document;
 use boardviewer::models::Layer;
-use boardviewer::parsers::FILE_FILTERS;
+use boardviewer::parsers::OPEN_FILTER;
 use boardviewer::schematic::SchematicDocument;
 use eframe::egui::{
     self, Align2, Color32, Context, Frame, Id, Key, Margin, Panel, Sense, Stroke, StrokeKind,
@@ -293,7 +293,7 @@ struct OpenFiles {
     board: Option<PathBuf>,
     pdf: Option<PathBuf>,
     /// Present only for opens initiated from the user's computer.
-    history_path: Option<PathBuf>,
+    history_paths: Vec<PathBuf>,
 }
 
 struct PendingOpen {
@@ -301,7 +301,7 @@ struct PendingOpen {
     front: ViewMode,
     result: Receiver<Result<(Option<Document>, Option<SchematicDocument>), String>>,
     board_path: Option<PathBuf>,
-    history_path: Option<PathBuf>,
+    history_paths: Vec<PathBuf>,
 }
 
 pub struct BoardViewerApp {
@@ -557,13 +557,13 @@ impl BoardViewerApp {
             OpenFiles {
                 pdf: Some(absolute(path)),
                 board: None,
-                history_path: Some(absolute(path)),
+                history_paths: vec![absolute(path)],
             }
         } else {
             OpenFiles {
                 board: Some(absolute(path)),
                 pdf: None,
-                history_path: Some(absolute(path)),
+                history_paths: vec![absolute(path)],
             }
         };
         self.request_open(ctx, files);
@@ -643,7 +643,7 @@ impl BoardViewerApp {
             .pdf
             .filter(|p| old.and_then(|t| t.viewer().path()) != Some(p.as_path()));
         let Some(label) = board.as_deref().or(pdf.as_deref()).map(file_name) else {
-            if let Some(path) = files.history_path {
+            for path in files.history_paths {
                 self.add_recent(&path);
             }
             self.focus_session(ctx, front);
@@ -687,7 +687,7 @@ impl BoardViewerApp {
                     front,
                     result: rx,
                     board_path,
-                    history_path: files.history_path,
+                    history_paths: files.history_paths,
                 });
                 self.loading_started = Instant::now();
                 self.last_error = None;
@@ -754,7 +754,7 @@ impl BoardViewerApp {
                 self.next_uid += 1;
             }
         }
-        if let Some(path) = job.history_path {
+        for path in job.history_paths {
             self.add_recent(&path);
         }
         self.focus_session(ctx, job.front);
@@ -784,23 +784,58 @@ impl BoardViewerApp {
                 OpenFiles {
                     board: board.as_deref().map(absolute),
                     pdf: pdf.as_deref().map(absolute),
-                    history_path: None,
+                    history_paths: Vec::new(),
                 },
             ),
         }
     }
 
-    fn browse(&mut self, ctx: &Context) {
-        let mut dialog = rfd::FileDialog::new().set_title("Open BoardView or Schematic PDF");
-        for (name, extensions) in FILE_FILTERS {
-            dialog = dialog.add_filter(*name, extensions);
+    fn open_selection(&mut self, ctx: &Context, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
         }
-        if let Some(path) = dialog
-            .add_filter("Schematic PDF", &["pdf"])
-            .add_filter("All Files", &["*"])
-            .pick_file()
-        {
-            self.open(ctx, &path);
+        let mut files = OpenFiles::default();
+        for path in paths {
+            let path = absolute(&path);
+            let extension = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .unwrap_or_default();
+            let slot = if extension.eq_ignore_ascii_case("pdf") {
+                &mut files.pdf
+            } else if OPEN_FILTER
+                .iter()
+                .any(|ext| extension.eq_ignore_ascii_case(ext))
+            {
+                &mut files.board
+            } else {
+                self.open_error(format!(
+                    "Unsupported file: {}. Select a BoardView or a schematic PDF.",
+                    file_name(&path)
+                ));
+                return;
+            };
+            if slot.is_some() {
+                self.open_error(
+                    "Choose at most one BoardView and one schematic PDF at a time.".into(),
+                );
+                return;
+            }
+            *slot = Some(path.clone());
+            files.history_paths.push(path);
+        }
+        self.request_open(ctx, files);
+    }
+
+    fn browse(&mut self, ctx: &Context) {
+        let supported: Vec<_> = OPEN_FILTER.iter().copied().chain(["pdf"]).collect();
+        let dialog = rfd::FileDialog::new()
+            .set_title("Open a BoardView, a schematic PDF, or one of each (Ctrl+click)")
+            .add_filter("BoardView and schematic PDF", &supported)
+            .add_filter("BoardView only", OPEN_FILTER)
+            .add_filter("Schematic PDF only", &["pdf"]);
+        if let Some(paths) = dialog.pick_files() {
+            self.open_selection(ctx, paths);
         }
     }
 
@@ -1805,6 +1840,42 @@ mod tests {
     }
 
     #[test]
+    fn picker_routes_singles_and_pairs_and_rejects_conflicting_selections() {
+        let ctx = Context::default();
+        let board = absolute(Path::new("samples/test_sample.bdv"));
+        let pdf = absolute(Path::new(
+            "vendor/pdfcraft/crates/ui-egui/tests/data/form.pdf",
+        ));
+        for (paths, has_board, has_pdf) in [
+            (vec![pdf.clone()], false, true),
+            (vec![board.clone()], true, false),
+            (vec![board.clone(), pdf.clone()], true, true),
+            (vec![pdf.clone(), board.clone()], true, true),
+        ] {
+            let mut app = BoardViewerApp::new(&ctx, "TEST".into());
+            app.recents.clear();
+            let count = paths.len();
+            app.open_selection(&ctx, paths);
+            wait_for(&mut app, &ctx, |a| a.pending_open.is_none());
+            assert_eq!(app.recents.len(), count);
+            assert_eq!(app.tabs.len(), 1);
+            assert_eq!(app.tabs[0].board().is_some(), has_board);
+            assert_eq!(app.tabs[0].viewer().has_document(), has_pdf);
+            assert_eq!(app.schematic_shown(), !has_board);
+            for invalid in [
+                vec![pdf.clone(), pdf.clone()],
+                vec![board.clone(), board.clone()],
+                vec![PathBuf::from("other.txt")],
+            ] {
+                app.open_selection(&ctx, invalid);
+                assert!(app.error().is_some());
+                assert!(app.pending_open.is_none() && app.replace_prompt.is_none());
+                assert_eq!(app.recents.len(), count);
+            }
+        }
+    }
+
+    #[test]
     fn offline_history_tracks_only_successful_local_opens() {
         let ctx = Context::default();
         let mut app = BoardViewerApp::new(&ctx, "TEST".into());
@@ -1959,7 +2030,7 @@ mod tests {
         let pair = |board: &Path, pdf: &Path| OpenFiles {
             board: Some(board.to_owned()),
             pdf: Some(pdf.to_owned()),
-            history_path: None,
+            history_paths: Vec::new(),
         };
         let verify = |app: &BoardViewerApp, board: &Path, pdf: &Path| {
             assert_eq!(app.tabs.len(), 1);

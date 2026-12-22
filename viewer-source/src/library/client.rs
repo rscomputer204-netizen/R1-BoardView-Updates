@@ -123,10 +123,96 @@ pub enum LocalStatus {
 /// Written next to the files after a verified download.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Installed {
+    #[serde(default)]
+    title: String,
     board: Option<String>,
     pdf: Option<String>,
     board_sha256: Option<String>,
     pdf_sha256: Option<String>,
+}
+
+/// Offline rows are reconstructed from completed local receipts, not the online catalog.
+#[derive(Debug, Clone)]
+pub struct OfflineModel {
+    pub id: String,
+    pub title: String,
+    pub board: Option<PathBuf>,
+    pub pdf: Option<PathBuf>,
+}
+
+fn cached_asset(folder: &Path, name: &str) -> Option<PathBuf> {
+    let path = Path::new(name);
+    if path.file_name()? != path.as_os_str() || name.contains([':', '/', '\\']) {
+        return None;
+    }
+    let full = folder.join(name);
+    let metadata = std::fs::symlink_metadata(&full).ok()?;
+    metadata.is_file().then_some(full)
+}
+
+pub fn offline_models(dir: &Path) -> Vec<OfflineModel> {
+    let mut rows = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir.join("models")) else {
+        return Vec::new();
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let folder = entry.path();
+        let id = entry.file_name().to_string_lossy().into_owned();
+        if id.ends_with(".part") {
+            continue;
+        }
+        let receipt = folder.join("installed.json");
+        let Ok(metadata) = std::fs::symlink_metadata(&receipt) else {
+            continue;
+        };
+        if !metadata.is_file() || metadata.len() > 65536 {
+            continue;
+        }
+        let Some(local) = std::fs::read(&receipt)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Installed>(&bytes).ok())
+        else {
+            continue;
+        };
+        let board = local
+            .board
+            .as_deref()
+            .and_then(|name| cached_asset(&folder, name));
+        let pdf = local
+            .pdf
+            .as_deref()
+            .and_then(|name| cached_asset(&folder, name));
+        if (board.is_none() && pdf.is_none())
+            || board.is_some() != local.board.is_some()
+            || pdf.is_some() != local.pdf.is_some()
+        {
+            continue;
+        }
+        let title = if local.title.trim().is_empty() {
+            board
+                .as_ref()
+                .or(pdf.as_ref())
+                .and_then(|path| path.file_stem())
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| id.clone())
+        } else {
+            local.title
+        };
+        rows.push((
+            metadata.modified().ok(),
+            OfflineModel {
+                id,
+                title,
+                board,
+                pdf,
+            },
+        ));
+    }
+    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
+    rows.into_iter().map(|(_, row)| row).collect()
 }
 
 pub fn model_dir(dir: &Path, model: &Model) -> PathBuf {
@@ -195,7 +281,10 @@ pub fn download(
     let result = (|| {
         let total = model.total_size();
         let mut done = 0;
-        let mut local = Installed::default();
+        let mut local = Installed {
+            title: model.title.clone(),
+            ..Installed::default()
+        };
         for kind in [FileKind::Board, FileKind::Pdf] {
             let Some(file) = model.file(kind) else {
                 continue;
@@ -311,6 +400,46 @@ mod tests {
             }),
             pdf: None,
         }
+    }
+
+    #[test]
+    fn offline_index_reads_legacy_and_new_receipts_without_an_online_catalog() {
+        let cache = tempfile::tempdir().unwrap();
+        let root = cache.path().join("models");
+        let setup = |id: &str, receipt: serde_json::Value| {
+            let folder = root.join(id);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("installed.json"), receipt.to_string()).unwrap();
+            for name in ["board.cad", "scheme.pdf"] {
+                std::fs::write(folder.join(name), b"test fixture").unwrap();
+            }
+        };
+        setup(
+            "pair",
+            serde_json::json!({"title":"Quanta Demo", "board":"board.cad", "pdf":"scheme.pdf"}),
+        );
+        setup("legacy", serde_json::json!({"pdf":"scheme.pdf"}));
+        setup("board-only", serde_json::json!({"board":"board.cad"}));
+        setup("unfinished.part", serde_json::json!({"pdf":"scheme.pdf"}));
+        setup(
+            "incomplete",
+            serde_json::json!({"board":"board.cad", "pdf":"absent.pdf"}),
+        );
+        setup(
+            "invalid-path",
+            serde_json::json!({"pdf":"../pair/scheme.pdf"}),
+        );
+        let rows = offline_models(cache.path());
+        assert_eq!(rows.len(), 3);
+        let pair = rows.iter().find(|r| r.id == "pair").unwrap();
+        assert_eq!(pair.title, "Quanta Demo");
+        assert!(pair.board.as_ref().unwrap().is_file() && pair.pdf.as_ref().unwrap().is_file());
+        assert!(
+            rows.iter()
+                .any(|r| r.id == "legacy" && r.title == "scheme" && r.board.is_none())
+        );
+        std::fs::remove_dir_all(root.join("pair")).unwrap();
+        assert_eq!(offline_models(cache.path()).len(), 2);
     }
 
     #[test]

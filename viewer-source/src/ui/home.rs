@@ -36,12 +36,16 @@ struct Download {
 }
 
 enum LibraryMsg {
+    OfflineIndex(u64, Vec<client::OfflineModel>),
     Catalog(Result<Fetched, String>),
     Progress(String, u64, u64),
     Finished(String, Result<(), String>),
 }
 
 pub struct Home {
+    downloaded: Vec<client::OfflineModel>,
+    offline_scan: u64,
+    offline_problem: Option<String>,
     search: String,
     local_search: String,
     pub show_local: bool,
@@ -64,6 +68,9 @@ impl Default for Home {
     fn default() -> Self {
         let (tx, rx) = channel();
         Self {
+            downloaded: Vec::new(),
+            offline_scan: 0,
+            offline_problem: None,
             search: String::new(),
             local_search: String::new(),
             show_local: true,
@@ -84,6 +91,18 @@ impl Default for Home {
 }
 
 impl Home {
+    fn refresh_downloaded(&mut self, ctx: &egui::Context) {
+        self.offline_scan += 1;
+        let generation = self.offline_scan;
+        let (dir, tx, wake) = (self.dir.clone(), self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(LibraryMsg::OfflineIndex(
+                generation,
+                client::offline_models(&dir),
+            ));
+            wake.request_repaint();
+        });
+    }
     /// Fetching the list or downloading files (keeps automated snapshots waiting).
     pub fn busy(&self) -> bool {
         self.fetching || !self.downloads.is_empty() || !self.started
@@ -105,12 +124,20 @@ impl Home {
 
     /// Process background results; call every frame.
     pub fn poll(&mut self, ctx: &egui::Context) {
+        if self.offline_scan == 0 {
+            self.refresh_downloaded(ctx);
+        }
         // Unit tests never reach for the network.
         if !self.started && !cfg!(test) {
             self.refresh(ctx);
         }
         while let Ok(message) = self.rx.try_recv() {
             match message {
+                LibraryMsg::OfflineIndex(generation, rows) => {
+                    if generation == self.offline_scan {
+                        self.downloaded = rows;
+                    }
+                }
                 LibraryMsg::Catalog(result) => {
                     self.fetching = false;
                     match result {
@@ -130,6 +157,7 @@ impl Home {
                 }
                 LibraryMsg::Finished(id, result) => {
                     self.downloads.remove(&id);
+                    self.refresh_downloaded(ctx);
                     let title = self.title_of(&id);
                     self.notice = Some(match result {
                         Ok(()) => (true, format!("\"{title}\" downloaded — click it to open.")),
@@ -365,8 +393,7 @@ impl Home {
         action
     }
 
-    /// A local MRU list, not a mirror of the online download cache. No file
-    /// contents or metadata are read while painting/filtering the list.
+    /// Show completed downloads as models and local file history separately.
     fn local_library(&mut self, ui: &mut egui::Ui, recents: &[String]) -> Option<HomeAction> {
         let mut action = None;
         ui.add(
@@ -379,14 +406,43 @@ impl Home {
         );
         ui.label(
             egui::RichText::new(format!(
-                "{} recent local file(s) · newest first",
+                "{} downloaded model(s) · {} recent local file(s)",
+                self.downloaded.len(),
                 recents.len()
             ))
             .color(MUTED),
         );
         let query = self.local_search.trim().to_lowercase();
+        if let Some(message) = &self.offline_problem {
+            ui.colored_label(AMBER, message);
+        }
+        let mut stale_download = false;
         egui::ScrollArea::vertical().id_salt("local-history-rows").auto_shrink([false, false]).show(ui, |ui| {
             let mut any = false;
+            for model in &self.downloaded {
+                let title = self.catalog.as_ref().and_then(|c| c.find(&model.id)).map_or(model.title.as_str(), |m| &m.title);
+                let names = model.board.iter().chain(model.pdf.iter()).filter_map(|p| p.file_name()).map(|s| s.to_string_lossy()).collect::<Vec<_>>().join(" · ");
+                if !query.is_empty() && !title.to_lowercase().contains(&query) && !names.to_lowercase().contains(&query) { continue; }
+                any = true;
+                let kind = match (model.board.is_some(), model.pdf.is_some()) {
+                    (true, true) => "BoardView + PDF", (true, false) => "BoardView", _ => "PDF"
+                };
+                let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 54.0), Sense::click());
+                let p = ui.painter_at(rect);
+                p.rect(rect, 6.0, hex(0x171d23), Stroke::new(1.0, if response.hovered() { NEON } else { hex(0x263039) }), StrokeKind::Inside);
+                let x = rect.left() + 12.0;
+                p.text(egui::pos2(x, rect.center().y - 1.0), Align2::LEFT_BOTTOM, title, bold(13.0), hex(0xf1f5f9));
+                p.text(egui::pos2(x, rect.center().y + 2.0), Align2::LEFT_TOP, format!("Downloaded · {kind} · {names}"), regular(11.0), GREEN);
+                if response.on_hover_text(names).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    if model.board.iter().chain(model.pdf.iter()).all(|p| p.is_file()) {
+                        self.offline_problem = None;
+                        action = Some(HomeAction::OpenModel {title: title.to_owned(), board: model.board.clone(), pdf: model.pdf.clone()});
+                    } else {
+                        self.offline_problem = Some("A downloaded file is missing. Download the model again from Online Library.".into());
+                        stale_download = true;
+                    }
+                }
+            }
             for recent in recents.iter().filter(|s| query.is_empty() || s.to_lowercase().contains(&query)) {
                 any = true;
                 let path = Path::new(recent);
@@ -406,9 +462,12 @@ impl Home {
                 }
             }
             if !any {
-                ui.label(if recents.is_empty() { "No local history yet. Choose Open File to open a board or schematic from this computer." } else { "No local files match this search." });
+                ui.label(if recents.is_empty() && self.downloaded.is_empty() { "Use Open File for a local board or PDF, or download a model from Online Library." } else { "No offline files match this search." });
             }
         });
+        if stale_download {
+            self.refresh_downloaded(ui.ctx());
+        }
         action
     }
 
@@ -642,6 +701,7 @@ impl Home {
                             Err(error) => (false, error),
                         });
                         self.update_status();
+                        self.refresh_downloaded(ui.ctx());
                     }
                 }
             }
@@ -730,6 +790,62 @@ mod tests {
         frame(ctx, home, vec![egui::Event::PointerMoved(at)]);
         frame(ctx, home, vec![button(true)]);
         frame(ctx, home, vec![button(false)])
+    }
+
+    #[test]
+    fn completed_download_is_clickable_offline_without_opening_it_online_first() {
+        let cache = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut home = Home {
+            dir: cache.path().into(),
+            started: true,
+            ..Default::default()
+        };
+        home.poll(&ctx); // Start the first, possibly empty index.
+        let folder = cache.path().join("models/new-model");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("A.bdv"), b"board").unwrap();
+        std::fs::write(folder.join("A.pdf"), b"pdf").unwrap();
+        std::fs::write(
+            folder.join("installed.json"),
+            r#"{"title":"New model A", "board":"A.bdv", "pdf":"A.pdf"}"#,
+        )
+        .unwrap();
+        home.tx
+            .send(LibraryMsg::Finished("new-model".into(), Ok(())))
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while home.downloaded.is_empty() {
+            home.poll(&ctx);
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1100.0, 700.0))),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| {
+            home.show(ui, None, &[]);
+        });
+        let at = output
+            .shapes
+            .into_iter()
+            .find_map(|clipped| match clipped.shape {
+                egui::Shape::Text(s) if s.galley.job.text == "New model A" => {
+                    Some(s.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("downloaded model must be rendered without a catalog or recent history");
+        match click(&ctx, &mut home, at) {
+            Some(HomeAction::OpenModel { board, pdf, .. }) => {
+                assert_eq!(board, Some(folder.join("A.bdv")));
+                assert_eq!(pdf, Some(folder.join("A.pdf")));
+            }
+            _ => panic!("offline row must open its cached pair"),
+        }
+        assert!(home.downloads.is_empty());
     }
 
     #[test]
