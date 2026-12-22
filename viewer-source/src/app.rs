@@ -112,10 +112,9 @@ impl BoardTab {
         if !std::mem::take(&mut self.board_reset_pending) {
             return;
         }
-        toolbar.parts.clear();
-        toolbar.nets.clear();
+        toolbar.clear_selection();
         self.canvas.reset_selection();
-        self.handle_canvas_events(status);
+        self.handle_canvas_events(toolbar, status);
         self.side.reset(&self.doc);
     }
 
@@ -185,17 +184,20 @@ impl BoardTab {
         }
     }
 
-    fn handle_canvas_events(&mut self, status: &mut Status) {
+    fn handle_canvas_events(&mut self, toolbar: &mut Toolbar, status: &mut Status) {
         for event in self.canvas.take_events() {
             match event {
                 CanvasEvent::PinSelected(pin) => {
                     let part = self.canvas.selected_part.clone();
+                    toolbar.show_part(&self.doc.board, part.as_deref(), pin);
                     self.side.show_part_pins(&self.doc, part.as_deref(), pin);
                 }
                 CanvasEvent::PartSelected(part) => {
+                    toolbar.show_part(&self.doc.board, part.as_deref(), None);
                     self.side.show_part_pins(&self.doc, part.as_deref(), None)
                 }
                 CanvasEvent::NetSelected(net) => {
+                    toolbar.nets.text.clone_from(&net);
                     if self.canvas.selected_part.is_none() {
                         self.side.show_net_pins(&self.doc, &net);
                     }
@@ -218,7 +220,7 @@ impl BoardTab {
         }
     }
 
-    fn handle_panel_events(&mut self, status: &mut Status) {
+    fn handle_panel_events(&mut self, toolbar: &mut Toolbar, status: &mut Status) {
         for event in self.side.take_events() {
             match event {
                 PanelEvent::PartSelected(name) => {
@@ -229,7 +231,7 @@ impl BoardTab {
                     self.canvas.select_net_by_name(&self.doc, &net, false)
                 }
             }
-            self.handle_canvas_events(status);
+            self.handle_canvas_events(toolbar, status);
         }
     }
 }
@@ -740,8 +742,7 @@ impl BoardViewerApp {
             self.tabs.clear();
             self.tabs.push(next.into());
             self.next_uid += 1;
-            self.toolbar.parts.clear();
-            self.toolbar.nets.clear();
+            self.toolbar.clear_selection();
             self.status.layer = "Side: TOP".into();
             self.status.zoom = "Zoom: 100%".into();
         } else if let Some(pdf) = pdf {
@@ -855,6 +856,7 @@ impl BoardViewerApp {
         }
         if self.tabs.is_empty() {
             self.current = 0;
+            self.toolbar.clear_selection();
             self.set_title(ctx, None);
             self.status.info = "Ready".into();
         }
@@ -983,9 +985,14 @@ impl BoardViewerApp {
                 zoom: String::new(),
             },
         );
-        if let Some(tab) = self.tab() {
+        if let Some(tab) = self
+            .current
+            .checked_sub(1)
+            .and_then(|i| self.tabs.get_mut(i))
+            .and_then(DocumentTab::board_mut)
+        {
             action(tab);
-            tab.handle_canvas_events(&mut status);
+            tab.handle_canvas_events(&mut self.toolbar, &mut status);
         }
         self.status = status;
     }
@@ -1004,6 +1011,13 @@ impl BoardViewerApp {
             ToolbarAction::Layer(layer) => self.with_tab(|t| t.canvas.set_layer(layer)),
             ToolbarAction::FlipHorizontal => self.with_tab(|t| t.canvas.flip_horizontal()),
             ToolbarAction::FlipVertical => self.with_tab(|t| t.canvas.flip_vertical()),
+            ToolbarAction::PinPicked(id) => self.with_tab(|t| {
+                if let Some(pin) = t.doc.board.pins.get(id)
+                    && Some(pin.part_name.as_str()) == t.canvas.selected_part.as_deref()
+                {
+                    t.canvas.select_pin(&t.doc, id, false);
+                }
+            }),
             ToolbarAction::PartSearched(name) => {
                 let mut status = std::mem::replace(
                     &mut self.status,
@@ -1013,9 +1027,14 @@ impl BoardViewerApp {
                         zoom: String::new(),
                     },
                 );
-                if let Some(tab) = self.tab() {
+                if let Some(tab) = self
+                    .current
+                    .checked_sub(1)
+                    .and_then(|i| self.tabs.get_mut(i))
+                    .and_then(DocumentTab::board_mut)
+                {
                     tab.canvas.select_part_by_name(&tab.doc, &name, true);
-                    tab.handle_canvas_events(&mut status);
+                    tab.handle_canvas_events(&mut self.toolbar, &mut status);
                     if tab.doc.board.parts.contains_key(&name) {
                         tab.side.show_part_pins(&tab.doc, Some(&name), None);
                     }
@@ -1031,9 +1050,14 @@ impl BoardViewerApp {
                         zoom: String::new(),
                     },
                 );
-                if let Some(tab) = self.tab() {
+                if let Some(tab) = self
+                    .current
+                    .checked_sub(1)
+                    .and_then(|i| self.tabs.get_mut(i))
+                    .and_then(DocumentTab::board_mut)
+                {
                     tab.canvas.select_net_by_name(&tab.doc, &net, true);
-                    tab.handle_canvas_events(&mut status);
+                    tab.handle_canvas_events(&mut self.toolbar, &mut status);
                     tab.side.show_net_pins(&tab.doc, &net);
                 }
                 self.status = status;
@@ -1046,6 +1070,7 @@ impl BoardViewerApp {
         let (name, value) = action.split_once(':').unwrap_or((action, ""));
         match name {
             "update-progress-preview" => self.updates.preview_transfer(),
+            "pinlist" => self.toolbar.show_pin_list(),
             "part" => self.apply_toolbar(ctx, ToolbarAction::PartSearched(value.into())),
             "net" => self.apply_toolbar(ctx, ToolbarAction::NetSearched(value.into())),
             "wire" => self.with_tab(|t| {
@@ -1649,7 +1674,7 @@ impl BoardViewerApp {
         // The board toolbar only belongs to the board; the PDF has its own header.
         if !self.schematic_shown() {
             Panel::top("toolbar")
-                .exact_size(52.0)
+                .exact_size(Toolbar::height(ui.available_width()))
                 .frame(Frame::NONE)
                 .show(ui, |ui| {
                     toolbar_actions =
@@ -1754,8 +1779,8 @@ impl BoardViewerApp {
                             .show(ui, |ui| {
                                 tab.canvas.show(ui, &tab.doc);
                             });
-                        tab.handle_canvas_events(&mut status);
-                        tab.handle_panel_events(&mut status);
+                        tab.handle_canvas_events(&mut self.toolbar, &mut status);
+                        tab.handle_panel_events(&mut self.toolbar, &mut status);
                     }
                     self.status = status;
                 });
@@ -2119,6 +2144,40 @@ mod tests {
     }
 
     #[test]
+    fn board_selection_updates_toolbar_once_without_overwriting_user_typing() {
+        let ctx = Context::default();
+        let mut app = BoardViewerApp::new(&ctx, "TEST".into());
+        let path = absolute(Path::new("samples/test_sample.bdv"));
+        let doc = Document::open(&path).unwrap();
+        let pin_two = doc.board.parts["U1"].pins[1];
+        app.tabs
+            .push(BoardTab::new(99, path, doc, BoardCanvas::new()).into());
+        app.current = 1;
+        app.with_tab(|t| t.canvas.select_part_by_name(&t.doc, "U1", false));
+        assert_eq!(
+            (&*app.toolbar.parts.text, &*app.toolbar.nets.text),
+            ("U1", "VCC")
+        );
+        app.apply_toolbar(&ctx, ToolbarAction::PinPicked(pin_two));
+        assert_eq!(
+            app.tabs[0].board().unwrap().canvas.selected_pin,
+            Some(pin_two)
+        );
+        assert_eq!(app.toolbar.nets.text, "GND");
+        app.with_tab(|t| t.canvas.select_part_by_name(&t.doc, "R1", false));
+        app.apply_toolbar(&ctx, ToolbarAction::PinPicked(pin_two)); // stale row after changing part
+        assert_eq!(
+            (&*app.toolbar.parts.text, &*app.toolbar.nets.text),
+            ("R1", "VCC")
+        );
+        app.toolbar.nets.text = "user query".into();
+        frame(&ctx, &mut app, 1100.0);
+        assert_eq!(app.toolbar.nets.text, "user query");
+        app.with_tab(|t| t.canvas.reset_selection());
+        assert!(app.toolbar.parts.text.is_empty() && app.toolbar.nets.text.is_empty());
+    }
+
+    #[test]
     fn schematic_and_board_find_each_other() {
         let ctx = Context::default();
         let mut app = BoardViewerApp::new(&ctx, "TEST".into());
@@ -2421,7 +2480,7 @@ mod tests {
         frame(&ctx, &mut app, 1100.0);
         assert_eq!(app.tabs[0].board_mut().unwrap().mode, ViewMode::Board);
         assert_eq!(app.toolbar.parts.text, "U1");
-        assert!(app.toolbar.nets.text.is_empty());
+        assert_eq!(app.toolbar.nets.text, "VCC");
         assert_eq!(
             app.tabs[0]
                 .board_mut()

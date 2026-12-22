@@ -1,7 +1,7 @@
 //! Port of `app/ui/toolbar.py` (BoardToolBar).
 use super::icons::{self, Icon};
 use super::theme::{self, CYAN, INPUT_BG, INPUT_BORDER, NEON, TEAL, bold, hex};
-use boardviewer::models::Layer;
+use boardviewer::models::{Board, Layer, PinId};
 use eframe::egui::{
     self, Align2, Color32, Id, Rect, Sense, Stroke, StrokeKind, TextEdit, TextureHandle, Vec2,
     pos2, vec2,
@@ -21,6 +21,24 @@ pub enum ToolbarAction {
     FlipVertical,
     PartSearched(String),
     NetSearched(String),
+    PinPicked(PinId),
+}
+
+struct PinRow {
+    id: PinId,
+    label: String,
+}
+
+struct PartMenu {
+    part: String,
+    rows: Vec<PinRow>,
+    default_pin: Option<PinId>,
+    shown_pin: Option<PinId>,
+}
+
+enum Pick {
+    Name(String),
+    Pin(PinId),
 }
 
 /// An editable combo box with a contains / case-insensitive completer.
@@ -50,7 +68,8 @@ impl SearchCombo {
         placeholder: &str,
         items: &[String],
         enabled: bool,
-    ) -> Option<String> {
+        part_menu: Option<&PartMenu>,
+    ) -> Option<Pick> {
         let (rect, _) = ui.allocate_exact_size(vec2(180.0, 27.0), Sense::hover());
         let arrow = Rect::from_min_max(pos2(rect.max.x - 21.0, rect.min.y), rect.max);
         let edit_rect = Rect::from_min_max(
@@ -109,7 +128,7 @@ impl SearchCombo {
             self.popup = None;
             let text = self.text.trim();
             if !text.is_empty() {
-                result = Some(text.to_owned());
+                result = Some(Pick::Name(text.to_owned()));
             }
         }
         if arrow_response.clicked() {
@@ -120,15 +139,19 @@ impl SearchCombo {
             };
         }
         if let Some(kind) = self.popup {
+            // Only the arrow is contextual. Typing always searches all board nets.
+            let menu = part_menu.filter(|_| kind == PopupKind::List);
             let query = self.text.trim().to_lowercase();
             let matches: Vec<&String> = match kind {
+                PopupKind::List if menu.is_some() => Vec::new(),
                 PopupKind::List => items.iter().collect(),
                 PopupKind::Completer => items
                     .iter()
                     .filter(|n| n.to_lowercase().contains(&query))
                     .collect(),
             };
-            if matches.is_empty() || !enabled {
+            let count = menu.map_or(matches.len(), |m| m.rows.len());
+            if (menu.is_none() && count == 0) || !enabled {
                 self.popup = None;
             } else {
                 let area = egui::Area::new(Id::new((id, "popup")))
@@ -140,18 +163,43 @@ impl SearchCombo {
                         .stroke(Stroke::new(1.0, TEAL))
                         .inner_margin(4)
                         .show(ui, |ui| {
-                            ui.set_width(rect.width() - 10.0);
+                            ui.set_width(if menu.is_some() {
+                                245.0
+                            } else {
+                                rect.width() - 10.0
+                            });
+                            if let Some(m) = menu {
+                                ui.label(
+                                    egui::RichText::new(format!("{} · {} pins", m.part, count))
+                                        .font(bold(12.0))
+                                        .color(CYAN),
+                                );
+                                ui.separator();
+                                if count == 0 {
+                                    ui.label("No pins listed");
+                                }
+                            }
                             let row = 22.0;
                             egui::ScrollArea::vertical()
                                 .max_height(row * 10.0)
-                                .show_rows(ui, row, matches.len(), |ui, range| {
+                                .id_salt((id, menu.map(|m| m.part.as_str())))
+                                .show_rows(ui, row, count, |ui, range| {
                                     ui.spacing_mut().item_spacing.y = 0.0;
                                     for index in range {
                                         let (r, response) = ui.allocate_exact_size(
                                             vec2(ui.available_width(), row),
                                             Sense::click(),
                                         );
-                                        if response.hovered() {
+                                        let pin = menu.map(|m| &m.rows[index]);
+                                        let label = pin.map_or_else(
+                                            || matches[index].as_str(),
+                                            |p| p.label.as_str(),
+                                        );
+                                        if response.hovered()
+                                            || pin.is_some_and(|p| {
+                                                menu.and_then(|m| m.shown_pin) == Some(p.id)
+                                            })
+                                        {
                                             ui.painter().rect_filled(r, 2.0, theme::SELECTION);
                                         }
                                         let color = if response.hovered() {
@@ -159,22 +207,27 @@ impl SearchCombo {
                                         } else {
                                             theme::TEXT_BRIGHT
                                         };
-                                        ui.painter().text(
+                                        ui.painter_at(r).text(
                                             r.left_center() + vec2(6.0, 0.0),
                                             Align2::LEFT_CENTER,
-                                            matches[index],
+                                            label,
                                             theme::regular(12.0),
                                             color,
                                         );
-                                        if response.clicked() {
-                                            result = Some(matches[index].clone());
+                                        if response.on_hover_text(label).clicked() {
+                                            result = Some(pin.map_or_else(
+                                                || Pick::Name(label.to_owned()),
+                                                |p| Pick::Pin(p.id),
+                                            ));
                                         }
                                     }
                                 });
                         });
                 });
                 if result.is_some() {
-                    self.text = result.clone().unwrap_or_default();
+                    if let Some(Pick::Name(name)) = &result {
+                        self.text.clone_from(name);
+                    }
                     self.popup = None;
                 } else if ui.input(|i| i.pointer.any_pressed()) {
                     // `hovered()` is only true for the top-most widget, so a press on
@@ -213,6 +266,7 @@ pub struct Toolbar {
     pub bview_on: bool,
     pub parts: SearchCombo,
     pub nets: SearchCombo,
+    part_menu: Option<PartMenu>,
     open_icon: Option<TextureHandle>,
 }
 
@@ -234,8 +288,80 @@ impl Toolbar {
             bview_on: true,
             parts: SearchCombo::default(),
             nets: SearchCombo::default(),
+            part_menu: None,
             open_icon,
         }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.parts.clear();
+        self.nets.clear();
+        self.part_menu = None;
+    }
+
+    pub fn show_pin_list(&mut self) {
+        if self.part_menu.is_some() {
+            self.nets.popup = Some(PopupKind::List);
+        }
+    }
+
+    pub fn show_part(&mut self, board: &Board, name: Option<&str>, selected: Option<PinId>) {
+        let Some(part) = name.and_then(|name| board.parts.get(name)) else {
+            self.clear_selection();
+            if let Some(pin) = selected.and_then(|id| board.pins.get(id)) {
+                self.nets.text.clone_from(&pin.net_name);
+            }
+            return;
+        };
+        self.parts.popup = None;
+        self.nets.popup = None;
+        self.parts.text.clone_from(&part.name);
+        if self.part_menu.as_ref().is_none_or(|m| m.part != part.name) {
+            let mut ids = part.pins.clone();
+            ids.sort_by_cached_key(|&id| {
+                super::side_panel::pin_sort_key(&board.pins[id].pin_number)
+            });
+            let default_pin = ids
+                .iter()
+                .copied()
+                .find(|&id| board.pins[id].pin_number.trim() == "1")
+                .or_else(|| ids.iter().copied().find(|&id| board.pins[id].is_pin_one))
+                .or_else(|| ids.first().copied());
+            let rows = ids
+                .into_iter()
+                .map(|id| {
+                    let pin = &board.pins[id];
+                    let number = if pin.pin_number.is_empty() {
+                        "—"
+                    } else {
+                        &pin.pin_number
+                    };
+                    let net = if pin.net_name.is_empty() {
+                        "(no net)"
+                    } else {
+                        &pin.net_name
+                    };
+                    PinRow {
+                        id,
+                        label: format!("Pin {number}  —  {net}"),
+                    }
+                })
+                .collect();
+            self.part_menu = Some(PartMenu {
+                part: part.name.clone(),
+                rows,
+                default_pin,
+                shown_pin: None,
+            });
+        }
+        let menu = self.part_menu.as_mut().unwrap();
+        menu.shown_pin = selected.or(menu.default_pin);
+        self.nets.text = menu
+            .shown_pin
+            .map(|id| board.pins[id].net_name.as_str())
+            .map(|net| if net.is_empty() { "(no net)" } else { net })
+            .unwrap_or_default()
+            .into();
     }
 
     /// `active` mirrors `set_board_active`; `layer` is the current canvas side.
@@ -262,9 +388,15 @@ impl Toolbar {
             Stroke::new(1.0, hex(0x282f37)),
         );
         let inner = rect.shrink2(vec2(8.0, 5.0));
+        let two_rows = rect.height() > 65.0;
+        let tools_row = if two_rows {
+            Rect::from_min_max(inner.min, pos2(inner.right(), inner.top() + 40.0))
+        } else {
+            inner
+        };
         ui.scope_builder(
             egui::UiBuilder::new()
-                .max_rect(inner)
+                .max_rect(tools_row)
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
             |ui| {
                 ui.set_clip_rect(inner.expand(2.0));
@@ -367,39 +499,73 @@ impl Toolbar {
                 ui.spacing_mut().item_spacing.x = 5.0;
                 ui.add_space(4.0);
                 separator(ui);
-                ui.label(egui::RichText::new(" Parts: ").font(bold(11.0)).color(CYAN));
-                if let Some(text) = self.parts.show(
-                    ui,
-                    "toolbar-parts",
-                    "Search part (e.g. PR5701)",
-                    part_names,
-                    active,
-                ) {
-                    actions.push(ToolbarAction::PartSearched(text));
-                }
-                if self
-                    .icon_button(ui, Some(Icon::Search), active, "Inspect Part", false)
-                    .clicked()
-                {
-                    let text = self.parts.text.trim().to_owned();
-                    if !text.is_empty() {
-                        actions.push(ToolbarAction::PartSearched(text));
-                    }
-                }
-                separator(ui);
-                ui.label(egui::RichText::new(" Nets: ").font(bold(11.0)).color(CYAN));
-                if let Some(text) = self.nets.show(
-                    ui,
-                    "toolbar-nets",
-                    "Search net (e.g. GND)",
-                    net_names,
-                    active,
-                ) {
-                    actions.push(ToolbarAction::NetSearched(text));
+                if !two_rows {
+                    self.search_fields(ui, active, part_names, net_names, &mut actions);
                 }
             },
         );
+        if two_rows {
+            let row = Rect::from_min_max(pos2(inner.left(), inner.top() + 43.0), inner.max);
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(row)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    self.search_fields(ui, active, part_names, net_names, &mut actions);
+                },
+            );
+        }
         actions
+    }
+
+    pub fn height(width: f32) -> f32 {
+        if width < 1260.0 { 92.0 } else { 52.0 }
+    }
+
+    fn search_fields(
+        &mut self,
+        ui: &mut egui::Ui,
+        active: bool,
+        part_names: &[String],
+        net_names: &[String],
+        actions: &mut Vec<ToolbarAction>,
+    ) {
+        ui.label(egui::RichText::new(" Parts: ").font(bold(11.0)).color(CYAN));
+        if let Some(Pick::Name(text)) = self.parts.show(
+            ui,
+            "toolbar-parts",
+            "Search part (e.g. PR5701)",
+            part_names,
+            active,
+            None,
+        ) {
+            actions.push(ToolbarAction::PartSearched(text));
+        }
+        if self
+            .icon_button(ui, Some(Icon::Search), active, "Inspect Part", false)
+            .clicked()
+        {
+            let text = self.parts.text.trim().to_owned();
+            if !text.is_empty() {
+                actions.push(ToolbarAction::PartSearched(text));
+            }
+        }
+        separator(ui);
+        ui.label(egui::RichText::new(" Nets: ").font(bold(11.0)).color(CYAN));
+        if let Some(pick) = self.nets.show(
+            ui,
+            "toolbar-nets",
+            "Search net (e.g. GND)",
+            net_names,
+            active,
+            self.part_menu.as_ref(),
+        ) {
+            actions.push(match pick {
+                Pick::Name(text) => ToolbarAction::NetSearched(text),
+                Pick::Pin(id) => ToolbarAction::PinPicked(id),
+            });
+        }
     }
 
     fn icon_button(
@@ -463,6 +629,36 @@ fn separator(ui: &mut egui::Ui) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn part_menu_preserves_repeated_nets_and_pin_names_in_natural_order() {
+        use boardviewer::document::Document;
+        use std::path::Path;
+        let doc = Document::open(Path::new("samples/test_sample.bdv")).unwrap();
+        let mut board = doc.board;
+        let ids = board.parts["U1"].pins.clone();
+        for (&id, (number, net)) in
+            ids.iter()
+                .zip([("10", "GND"), ("1", "VCC"), ("2", "GND"), ("A1", "")])
+        {
+            board.pins[id].pin_number = number.into();
+            board.pins[id].net_name = net.into();
+        }
+        let ctx = egui::Context::default();
+        let mut toolbar = Toolbar::new(&ctx);
+        toolbar.show_part(&board, Some("U1"), None);
+        assert_eq!((&*toolbar.parts.text, &*toolbar.nets.text), ("U1", "VCC"));
+        let menu = toolbar.part_menu.as_ref().unwrap();
+        assert_eq!(
+            menu.rows.iter().map(|p| p.id).collect::<Vec<_>>(),
+            [ids[1], ids[2], ids[0], ids[3]]
+        );
+        assert_eq!(menu.rows.last().unwrap().label, "Pin A1  —  (no net)");
+        toolbar.show_part(&board, Some("U1"), Some(ids[3]));
+        assert_eq!(toolbar.nets.text, "(no net)");
+        toolbar.clear_selection();
+        assert!(toolbar.part_menu.is_none() && toolbar.nets.text.is_empty());
+    }
+
     fn run_frame(
         ctx: &egui::Context,
         combo: &mut SearchCombo,
@@ -478,7 +674,11 @@ mod tests {
         let mut field = Rect::NOTHING;
         let _ = ctx.run_ui(input, |ui| {
             field = ui.available_rect_before_wrap();
-            picked = combo.show(ui, "test-combo", "Search", items, true);
+            if let Some(Pick::Name(name)) =
+                combo.show(ui, "test-combo", "Search", items, true, None)
+            {
+                picked = Some(name);
+            }
         });
         (picked, field)
     }
