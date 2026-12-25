@@ -2,17 +2,17 @@
   "schema": 1,
   "software_name": "R1 BoardView",
   "target": "windows-x86_64",
-  "current_version": "0.3.14",
-  "latest_version": "0.3.15",
-  "release_date": "2026-12-25T11:39:01Z",
-  "changelog": "hello",
+  "current_version": "0.3.15",
+  "latest_version": "0.3.16",
+  "release_date": "2026-12-25T12:00:08Z",
+  "changelog": "Schematic PDF manual zoom now reaches 600% with the zoom buttons or mouse wheel. BoardView zoom and Find in Schematic are unchanged.",
   "updated_files": [
     "BoardViewer.exe"
   ],
   "deleted_files": [],
   "files": {
     "BoardViewer.exe": {
-      "sha256": "0fc36c072ba9b5435255e42d15b2003bf48caf93d53002eb7cb8a4a2ab2eb00e",
+      "sha256": "2fe16ec838ce03f2015cc1019f7bd64f22b81d32138dffc8f1d517119ae92b71",
       "bytes": 26549248
     },
     "THIRD_PARTY_NOTICES.md": {

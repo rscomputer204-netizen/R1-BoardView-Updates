@@ -64,6 +64,8 @@ const PENS: [(&str, Color32, f32); 4] = [
 
 /// One wheel notch in egui points.
 const WHEEL_NOTCH: f32 = 50.0;
+const PDF_ZOOM_MIN: f32 = 0.4;
+const PDF_ZOOM_MAX: f32 = 6.0;
 /// Zoom used by "Find in Schematic" to show the part close up (400 %).
 const FIND_ZOOM: f32 = 4.0;
 /// Space around the pages and between consecutive pages (screen points).
@@ -457,11 +459,11 @@ impl SchematicViewer {
     }
 
     pub fn zoom_in(&mut self) {
-        self.set_zoom((self.zoom * 1.25).min(4.0), None);
+        self.set_zoom(self.zoom * 1.25, None);
     }
 
     pub fn zoom_out(&mut self) {
-        self.set_zoom((self.zoom / 1.25).max(0.4), None);
+        self.set_zoom(self.zoom / 1.25, None);
     }
 
     /// Start fresh when the user comes back from the board: no search, selection or
@@ -507,6 +509,7 @@ impl SchematicViewer {
 
     /// Change zoom keeping the content under `anchor` (default: the view centre) in place.
     fn set_zoom(&mut self, zoom: f32, anchor: Option<Pos2>) {
+        let zoom = zoom.clamp(PDF_ZOOM_MIN, PDF_ZOOM_MAX);
         let old_zoom = self.zoom;
         self.zoom = zoom;
         if !self.body.is_positive() || (zoom / old_zoom - 1.0).abs() < 1e-6 || self.doc.is_none() {
@@ -1325,9 +1328,9 @@ impl SchematicViewer {
                 let zoom_in = self.zoom_wheel > 0.0;
                 self.zoom_wheel -= WHEEL_NOTCH * self.zoom_wheel.signum();
                 let zoom = if zoom_in {
-                    (self.zoom * step).min(4.0)
+                    self.zoom * step
                 } else {
-                    (self.zoom / step).max(0.4)
+                    self.zoom / step
                 };
                 self.set_zoom(zoom, Some(pointer));
             }
@@ -2271,6 +2274,25 @@ mod tests {
             )],
         );
         assert!((viewer.zoom - 1.5625).abs() < 1e-3, "zoom {}", viewer.zoom);
+        viewer.set_zoom(4.0, None);
+        run(
+            &mut viewer,
+            vec![wheel(
+                egui::MouseWheelUnit::Line,
+                1.0,
+                egui::Modifiers::NONE,
+            )],
+        );
+        assert_eq!(viewer.zoom_percent(), 500);
+        run(
+            &mut viewer,
+            vec![wheel(
+                egui::MouseWheelUnit::Line,
+                3.0,
+                egui::Modifiers::NONE,
+            )],
+        );
+        assert_eq!(viewer.zoom_percent(), 600);
         run(
             &mut viewer,
             vec![button(egui::PointerButton::Secondary, false)],
@@ -2343,12 +2365,12 @@ mod tests {
     }
 
     #[test]
-    fn zoom_limits_and_paging_match_python() {
+    fn manual_zoom_stops_at_600_percent_and_preserves_fit_and_paging() {
         let mut viewer = SchematicViewer::default();
         for _ in 0..20 {
             viewer.zoom_in();
         }
-        assert_eq!(viewer.zoom, 4.0);
+        assert_eq!(viewer.zoom_percent(), 600);
         for _ in 0..20 {
             viewer.zoom_out();
         }
