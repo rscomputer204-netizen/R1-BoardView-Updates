@@ -427,12 +427,7 @@ impl Toolbar {
             ids.sort_by_cached_key(|&id| {
                 super::side_panel::pin_sort_key(&board.pins[id].pin_number)
             });
-            let default_pin = ids
-                .iter()
-                .copied()
-                .find(|&id| board.pins[id].pin_number.trim() == "1")
-                .or_else(|| ids.iter().copied().find(|&id| board.pins[id].is_pin_one))
-                .or_else(|| ids.first().copied());
+            let default_pin = super::side_panel::default_part_pin(board, &ids);
             let rows = ids
                 .into_iter()
                 .map(|id| {

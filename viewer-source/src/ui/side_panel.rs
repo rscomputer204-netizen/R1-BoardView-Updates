@@ -5,7 +5,7 @@ use super::theme::{
     hex, pt, regular, semibold,
 };
 use boardviewer::document::Document;
-use boardviewer::models::{Part, Pin, PinId};
+use boardviewer::models::{Board, Part, PinId};
 use eframe::egui::{
     self, Align2, Color32, FontId, Rect, Sense, Stroke, StrokeKind, TextEdit, Vec2, pos2, vec2,
 };
@@ -16,6 +16,7 @@ use eframe::egui::{
 pub enum PanelEvent {
     PartSelected(String),
     PinSelected(PinId),
+    NetPinSelected(PinId, bool),
     NetSelected(String),
 }
 
@@ -35,7 +36,6 @@ enum ListTab {
 const ROW: f32 = 25.0;
 const HEADER: f32 = 26.0;
 const MAX_LIST_ROWS: usize = 1001;
-const MAX_NET_PINS: usize = 250;
 
 pub struct SidePanel {
     page: Page,
@@ -53,8 +53,8 @@ pub struct SidePanel {
     active_pin_row: Option<usize>,
     scroll_to_active: bool,
     current_net: Option<String>,
-    net_pins: Vec<PinId>,
     selected_net_pin_row: Option<usize>,
+    scroll_net_to: Option<usize>,
     events: Vec<PanelEvent>,
 }
 
@@ -99,8 +99,8 @@ impl SidePanel {
             active_pin_row: None,
             scroll_to_active: false,
             current_net: None,
-            net_pins: Vec::new(),
             selected_net_pin_row: None,
+            scroll_net_to: None,
             events: Vec::new(),
         };
         panel.populate_parts(doc);
@@ -146,20 +146,46 @@ impl SidePanel {
         let Some(part) = part.and_then(|name| doc.board.parts.get(name)) else {
             self.current_part = None;
             self.current_net = None;
+            self.sorted_pins.clear();
+            self.active_pin_row = None;
+            self.selected_net_pin_row = None;
+            self.scroll_net_to = None;
             self.page = Page::Tabs;
             return;
         };
-        self.current_part = Some(part.name.clone());
+        if self.current_part.as_deref() != Some(&part.name) {
+            self.current_part = Some(part.name.clone());
+            self.sorted_pins.clone_from(&part.pins);
+            self.sorted_pins
+                .sort_by_cached_key(|&id| pin_sort_key(&doc.board.pins[id].pin_number));
+        }
         self.page = Page::PartDetail;
-        let mut pins = part.pins.clone();
-        pins.sort_by_cached_key(|&id| pin_sort_key(&doc.board.pins[id].pin_number));
-        let active_number = active_pin.map(|id| doc.board.pins[id].pin_number.as_str());
-        self.active_pin_row = active_number.and_then(|n| {
-            pins.iter()
-                .rposition(|&id| doc.board.pins[id].pin_number == n)
-        });
+        let pin = active_pin.or_else(|| default_part_pin(&doc.board, &self.sorted_pins));
+        self.active_pin_row = pin.and_then(|id| self.sorted_pins.iter().position(|&p| p == id));
+        self.current_net = self
+            .part_pin()
+            .map(|p| &doc.board.pins[p].net_name)
+            .filter(|n| doc.board.nets.contains_key(*n))
+            .cloned();
         self.scroll_to_active = self.active_pin_row.is_some();
-        self.sorted_pins = pins;
+        self.selected_net_pin_row = None;
+        self.scroll_net_to = None;
+    }
+
+    fn part_pin(&self) -> Option<PinId> {
+        self.active_pin_row
+            .and_then(|row| self.sorted_pins.get(row).copied())
+    }
+
+    pub fn follow_pin(&mut self, doc: &Document, part: Option<&str>, pin: Option<PinId>) {
+        let stay_on_net = self.page == Page::NetDetail || part.is_none();
+        self.show_part_pins(doc, part, pin);
+        if stay_on_net && let Some(id) = pin {
+            let name = &doc.board.pins[id].net_name;
+            if doc.board.nets.contains_key(name) {
+                self.enter_net(doc, name, Some(id));
+            }
+        }
     }
 
     /// Back to the full Parts list with no filter or highlighted row.
@@ -174,22 +200,78 @@ impl SidePanel {
         self.current_net = None;
         self.active_pin_row = None;
         self.selected_net_pin_row = None;
+        self.scroll_net_to = None;
         self.populate_parts(doc);
         self.populate_nets(doc);
     }
 
     pub fn show_net_pins(&mut self, doc: &Document, net_name: &str) {
+        self.enter_net(doc, net_name, self.part_pin());
+    }
+
+    fn enter_net(&mut self, doc: &Document, net_name: &str, pin: Option<PinId>) {
         let Some(net) = doc.board.nets.get(net_name) else {
             return;
         };
         self.current_net = Some(net_name.to_owned());
         self.page = Page::NetDetail;
-        self.net_pins = net.pins.iter().copied().take(MAX_NET_PINS).collect();
-        self.selected_net_pin_row = None;
+        self.selected_net_pin_row = pin.and_then(|id| net.pins.iter().position(|&p| p == id));
+        self.scroll_net_to = self.selected_net_pin_row;
+    }
+
+    fn detail_tabs(&mut self, ui: &mut egui::Ui, doc: &Document) {
+        let net = self
+            .current_net
+            .as_ref()
+            .and_then(|name| doc.board.nets.get(name));
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            if back_button(ui, "◀ List").clicked() {
+                self.tab = if self.page == Page::NetDetail {
+                    ListTab::Net
+                } else {
+                    ListTab::Part
+                };
+                self.page = Page::Tabs;
+                return;
+            }
+            if ui
+                .add_enabled_ui(self.current_part.is_some(), |ui| {
+                    tab_button(ui, "Part", self.page == Page::PartDetail)
+                })
+                .inner
+                .clicked()
+                && self.page != Page::PartDetail
+            {
+                let part = self.current_part.clone();
+                self.show_part_pins(doc, part.as_deref(), self.part_pin());
+            } else if ui
+                .add_enabled_ui(net.is_some(), |ui| {
+                    tab_button(
+                        ui,
+                        &format!("Net ({})", net.map_or(0, |n| n.pins.len())),
+                        self.page == Page::NetDetail,
+                    )
+                })
+                .inner
+                .clicked()
+                && self.page != Page::NetDetail
+                && let Some(net) = net
+            {
+                let pin = self.part_pin();
+                self.enter_net(doc, &net.name, pin);
+                if let Some(id) = pin {
+                    self.events.push(PanelEvent::PinSelected(id));
+                }
+            }
+        });
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, doc: &Document) {
         ui.add_space(4.0);
+        if self.page != Page::Tabs {
+            self.detail_tabs(ui, doc);
+        }
         match self.page {
             Page::Tabs => self.list_page(ui, doc),
             Page::PartDetail => self.part_page(ui, doc),
@@ -396,9 +478,6 @@ impl SidePanel {
         };
         let name = part.name.clone();
         ui.horizontal(|ui| {
-            if back_button(ui, "◀ Parts").clicked() {
-                self.page = Page::Tabs;
-            }
             let header = ui.add(
                 egui::Label::new(egui::RichText::new(&name).font(bold(15.0)).color(NEON))
                     .sense(Sense::click())
@@ -475,10 +554,6 @@ impl SidePanel {
             self.active_pin_row = Some(row);
             let id = self.sorted_pins[row];
             self.events.push(PanelEvent::PinSelected(id));
-            let net = &doc.board.pins[id].net_name;
-            if !net.is_empty() {
-                self.events.push(PanelEvent::NetSelected(net.clone()));
-            }
         }
     }
 
@@ -492,74 +567,79 @@ impl SidePanel {
             return;
         };
         ui.horizontal(|ui| {
-            if back_button(ui, "◀ Nets").clicked() {
-                self.page = Page::Tabs;
-            }
-            ui.add(
-                egui::Label::new(egui::RichText::new(&net.name).font(bold(13.0)).color(NEON))
-                    .truncate(),
-            );
+            ui.label(egui::RichText::new(&net.name).font(bold(14.0)).color(NEON));
+            ui.checkbox(&mut self.net_preview, "Preview")
+                .on_hover_text("Center the board on a pin when you click its row");
         });
-        let info = if net.pins.len() > MAX_NET_PINS {
-            format!(
-                "{} pins connected across board (showing first {MAX_NET_PINS})",
-                net.pins.len()
-            )
-        } else {
-            format!("{} pins connected across board", net.pins.len())
-        };
-        ui.add(
-            egui::Label::new(egui::RichText::new(info).font(regular(11.0)).color(MUTED)).truncate(),
+        ui.label(
+            egui::RichText::new(format!("{} pin entries on this board", net.pins.len()))
+                .font(regular(11.0))
+                .color(MUTED),
         );
         ui.add_space(4.0);
-        let pins: Vec<&Pin> = self
-            .net_pins
-            .iter()
-            .map(|&id| &doc.board.pins[id])
-            .collect();
-        let ref_width = column_width(
-            ui,
-            pins.iter().map(|p| p.part_name.as_str()),
-            regular(12.0),
-            "RefDes",
-        );
-        let pin_width = column_width(
-            ui,
-            pins.iter().map(|p| p.pin_number.as_str()),
-            regular(12.0),
-            "Pin",
-        );
+        // Borrow the complete net and render only visible rows. No per-frame
+        // allocation or text measurement proportional to the size of the net.
+        let width = ui.available_width();
         let clicked = table(
             ui,
             "netpins",
-            &["RefDes", "Pin", "Layer"],
-            &[ref_width, pin_width],
-            pins.len(),
+            &["Side", "RefDes", "Pin", "Info"],
+            &[
+                38.0,
+                (width * 0.24).clamp(58.0, 100.0),
+                (width * 0.17).clamp(44.0, 76.0),
+            ],
+            net.pins.len(),
             self.selected_net_pin_row,
-            None,
+            self.scroll_net_to.take(),
             true,
             |painter, row, cells| {
-                let pin = pins[row];
+                let pin = &doc.board.pins[net.pins[row]];
+                let side = match pin.layer {
+                    boardviewer::models::Layer::Top => "T",
+                    boardviewer::models::Layer::Bottom => "B",
+                    boardviewer::models::Layer::Both => "T/B",
+                };
                 cell(
                     painter,
                     cells[0],
-                    &pin.part_name,
+                    side,
                     regular(12.0),
-                    CYAN,
+                    MUTED,
                     Align2::LEFT_CENTER,
                 );
                 cell(
                     painter,
                     cells[1],
-                    &pin.pin_number,
-                    regular(12.0),
-                    hex(0x38bdf8),
+                    &pin.part_name,
+                    semibold(12.0),
+                    CYAN,
                     Align2::LEFT_CENTER,
                 );
                 cell(
                     painter,
                     cells[2],
-                    pin.layer.name(),
+                    &pin.pin_number,
+                    regular(12.0),
+                    CYAN,
+                    Align2::LEFT_CENTER,
+                );
+                let info = doc
+                    .board
+                    .parts
+                    .get(&pin.part_name)
+                    .map(|p| {
+                        [p.value.as_str(), p.part_type.as_str()]
+                            .into_iter()
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" · ")
+                    })
+                    .unwrap_or_default();
+                cell(
+                    painter,
+                    cells[3],
+                    if info.is_empty() { "—" } else { &info },
                     regular(12.0),
                     theme::TEXT,
                     Align2::LEFT_CENTER,
@@ -568,14 +648,20 @@ impl SidePanel {
         );
         if let Some(row) = clicked {
             self.selected_net_pin_row = Some(row);
-            let id = self.net_pins[row];
-            self.events.push(PanelEvent::PinSelected(id));
-            let part = &doc.board.pins[id].part_name;
-            if !part.is_empty() {
-                self.events.push(PanelEvent::PartSelected(part.clone()));
-            }
+            self.events
+                .push(PanelEvent::NetPinSelected(net.pins[row], self.net_preview));
         }
     }
+}
+
+/// Same reference pin in the toolbar and inspector when a part body is selected.
+pub(super) fn default_part_pin(board: &Board, sorted: &[PinId]) -> Option<PinId> {
+    sorted
+        .iter()
+        .copied()
+        .find(|&id| board.pins[id].pin_number.trim() == "1")
+        .or_else(|| sorted.iter().copied().find(|&id| board.pins[id].is_pin_one))
+        .or_else(|| sorted.first().copied())
 }
 
 fn theme_lower(filter: &str) -> String {
@@ -701,6 +787,7 @@ fn table(
     let body = Rect::from_min_max(pos2(inner.min.x, header_rect.max.y), inner.max);
     let mut clicked = None;
     ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
         let mut area = egui::ScrollArea::vertical()
             .id_salt(id)
             .auto_shrink([false, false]);
@@ -832,6 +919,96 @@ fn back_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contextual_tabs_count_the_whole_net_and_restore_the_exact_pin() {
+        use boardviewer::models::{Layer, Pin};
+        let mut board = Board::new("test", "test");
+        for i in 0..691 {
+            let owner = if i < 689 {
+                format!("R{i}")
+            } else {
+                "PU17".to_owned()
+            };
+            let mut pin = Pin::new(&owner, if i < 689 { "1" } else { "2" }, i as f64, 0.0);
+            pin.net_name = "NC".into();
+            pin.layer = if i % 2 == 0 {
+                Layer::Top
+            } else {
+                Layer::Bottom
+            };
+            board.add_pin(pin);
+        }
+        board.add_pin(Pin::new("NO_NET", "A1", 0.0, 0.0));
+        let doc = Document::prepare(board);
+        let mut side = SidePanel::new(&doc);
+        side.show_part_pins(&doc, Some("PU17"), Some(689));
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let frame = |side: &mut SidePanel, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(340.0, 550.0))),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| side.show(ui, &doc));
+            output.textures_delta.clear();
+            output
+                .shapes
+                .into_iter()
+                .filter_map(|s| match s.shape {
+                    egui::Shape::Text(t) => {
+                        Some((t.galley.job.text.clone(), t.visual_bounding_rect().center()))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let click_label = |side: &mut SidePanel, label: &str| {
+            let shapes = frame(side, vec![]);
+            let point = shapes
+                .iter()
+                .find(|(text, _)| text == label)
+                .expect(label)
+                .1;
+            let button = |pressed| egui::Event::PointerButton {
+                pos: point,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(side, vec![egui::Event::PointerMoved(point)]);
+            frame(side, vec![button(true)]);
+            frame(side, vec![button(false)]);
+        };
+        click_label(&mut side, "Net (691)");
+        assert_eq!(side.page, Page::NetDetail);
+        assert_eq!(side.selected_net_pin_row, Some(689));
+        assert_eq!(side.take_events(), vec![PanelEvent::PinSelected(689)]);
+        let visible = frame(&mut side, vec![]);
+        assert!(
+            visible.iter().any(|(text, _)| text == "PU17"),
+            "must scroll past row 250"
+        );
+        assert!(
+            visible.len() < 200,
+            "must paint only visible rows, not all 691 pins"
+        );
+        side.follow_pin(&doc, Some("PU17"), Some(690));
+        assert_eq!(side.page, Page::NetDetail);
+        assert_eq!(side.selected_net_pin_row, Some(690));
+        click_label(&mut side, "Part");
+        assert_eq!(side.page, Page::PartDetail);
+        assert_eq!(
+            side.part_pin(),
+            Some(690),
+            "duplicate pin numbers must not change the selected pin"
+        );
+        side.show_part_pins(&doc, Some("NO_NET"), None);
+        click_label(&mut side, "Net (0)");
+        assert_eq!(side.page, Page::PartDetail);
+        assert!(side.take_events().is_empty());
+    }
 
     #[test]
     fn pin_sort_matches_python_key() {

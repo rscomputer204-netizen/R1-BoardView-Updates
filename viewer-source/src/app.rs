@@ -190,7 +190,7 @@ impl BoardTab {
                 CanvasEvent::PinSelected(pin) => {
                     let part = self.canvas.selected_part.clone();
                     toolbar.show_part(&self.doc.board, part.as_deref(), pin);
-                    self.side.show_part_pins(&self.doc, part.as_deref(), pin);
+                    self.side.follow_pin(&self.doc, part.as_deref(), pin);
                 }
                 CanvasEvent::PartSelected(part) => {
                     toolbar.show_part(&self.doc.board, part.as_deref(), None);
@@ -227,6 +227,13 @@ impl BoardTab {
                     self.canvas.select_part_by_name(&self.doc, &name, true)
                 }
                 PanelEvent::PinSelected(id) => self.canvas.select_pin(&self.doc, id, false),
+                PanelEvent::NetPinSelected(id, center) => {
+                    let layer = self.doc.board.pins[id].layer;
+                    if matches!(layer, Layer::Top | Layer::Bottom) {
+                        self.canvas.set_layer(layer);
+                    }
+                    self.canvas.select_pin(&self.doc, id, center);
+                }
                 PanelEvent::NetSelected(net) => {
                     self.canvas.select_net_by_name(&self.doc, &net, false)
                 }
