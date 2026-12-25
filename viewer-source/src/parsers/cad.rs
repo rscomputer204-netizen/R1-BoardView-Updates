@@ -70,11 +70,23 @@ struct Component {
     layer: Layer,
     rotation: f64,
     shape: String,
+    device: String,
+}
+
+/// DEVICE identifiers and PART descriptions can contain spaces. Use the full
+/// argument, dropping quotes only when they enclose the entire argument.
+fn field_text<'a>(line: &'a str, keyword: &str) -> &'a str {
+    let rest = strip(&line[keyword.len()..]);
+    rest.strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(rest)
 }
 
 fn parse_gencad(lines: &[&str], board: &mut Board) {
     let mut shapes: HashMap<String, Vec<(String, f64, f64)>> = HashMap::new();
     let mut components: IndexMap<String, Component> = IndexMap::new();
+    let mut devices = HashMap::new();
+    let mut device = None;
     let mut signals: IndexMap<String, Vec<(String, String)>> = IndexMap::new();
     let mut section = String::new();
     let mut shape: Option<String> = None;
@@ -87,6 +99,7 @@ fn parse_gencad(lines: &[&str], board: &mut Board) {
         }
         if line.starts_with('$') {
             section = split(line)[0].to_uppercase();
+            device = None;
             continue;
         }
         let t = split(line);
@@ -135,8 +148,26 @@ fn parse_gencad(lines: &[&str], board: &mut Board) {
                             }
                         }
                         "SHAPE" if t.len() > 1 => entry.shape = t[1].to_owned(),
+                        "DEVICE" => entry.device = field_text(line, t[0]).to_owned(),
                         _ => {}
                     }
+                }
+            }
+            "$DEVICES" => {
+                let arg = field_text(line, t[0]);
+                match command.as_str() {
+                    "DEVICE" => device = (!arg.is_empty()).then_some(arg),
+                    "PART" | "VALUE" if !arg.is_empty() => {
+                        if let Some(key) = device {
+                            let fields = devices.entry(key).or_insert(("", ""));
+                            if command == "PART" {
+                                fields.0 = arg;
+                            } else {
+                                fields.1 = arg;
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             "$SIGNALS" => {
@@ -169,6 +200,14 @@ fn parse_gencad(lines: &[&str], board: &mut Board) {
     }
     for (name, info) in &components {
         let mut part = Part::new(name.clone(), info.layer);
+        if let Some(&(description, value)) = devices.get(info.device.as_str()) {
+            // Some exporters repeat an internal DeviceNN key in PART. It is
+            // not a description; prefer the actual VALUE in that case.
+            part.value = value.to_owned();
+            if description != info.device && description != value {
+                part.part_type = description.to_owned();
+            }
+        }
         (part.x, part.y, part.rotation) = (info.cx, info.cy, info.rotation);
         board.set_part(part);
         let radians = info.rotation.to_radians();
@@ -193,6 +232,34 @@ fn parse_gencad(lines: &[&str], board: &mut Board) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_net_row_has_its_own_device_description_and_value() {
+        let cad = "$DEVICES\nDEVICE Sensor A\nPART \"Temperature sensor, 3.3 V\"\nDEVICE RX\nPART RESISTOR, 5%, 1/16 W\nVALUE 0 Ohm\n$ENDDEVICES\n$SHAPES\nSHAPE P1\nPIN 1 P 0 0\n$COMPONENTS\nCOMPONENT UX3\nSHAPE P1\nDEVICE \"Sensor A\"\nCOMPONENT R1\nSHAPE P1\nDEVICE RX\nCOMPONENT R2\nSHAPE P1\nDEVICE RX\nCOMPONENT T1\nSHAPE P1\nDEVICE Missing\n$SIGNALS\nSIGNAL SMB_GPU_CLK\nNODE UX3 1\nNODE R1 1\nNODE R2 1\nNODE T1 1\n";
+        let mut board = Board::default();
+        parse_gencad(&readlines(cad), &mut board);
+        let rows: Vec<_> = board.nets["SMB_GPU_CLK"]
+            .pins
+            .iter()
+            .map(|&id| {
+                let part = &board.parts[&board.pins[id].part_name];
+                (
+                    part.name.as_str(),
+                    part.part_type.as_str(),
+                    part.value.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("UX3", "Temperature sensor, 3.3 V", ""),
+                ("R1", "RESISTOR, 5%, 1/16 W", "0 Ohm"),
+                ("R2", "RESISTOR, 5%, 1/16 W", "0 Ohm"),
+                ("T1", "", ""),
+            ]
+        );
+    }
 
     #[test]
     fn gencad_places_rotated_mirrored_pins() {

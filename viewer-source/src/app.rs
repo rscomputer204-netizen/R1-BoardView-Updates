@@ -1078,6 +1078,22 @@ impl BoardViewerApp {
         match name {
             "update-progress-preview" => self.updates.preview_transfer(),
             "pinlist" => self.toolbar.show_pin_list(),
+            "pin" => self.with_tab(|t| {
+                if let Some(id) = t
+                    .canvas
+                    .selected_part
+                    .as_ref()
+                    .and_then(|name| t.doc.board.parts.get(name))
+                    .and_then(|p| {
+                        p.pins
+                            .iter()
+                            .copied()
+                            .find(|&id| t.doc.board.pins[id].pin_number == value)
+                    })
+                {
+                    t.canvas.select_pin(&t.doc, id, false);
+                }
+            }),
             "part" => self.apply_toolbar(ctx, ToolbarAction::PartSearched(value.into())),
             "net" => self.apply_toolbar(ctx, ToolbarAction::NetSearched(value.into())),
             "wire" => self.with_tab(|t| {

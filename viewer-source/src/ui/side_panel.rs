@@ -178,9 +178,8 @@ impl SidePanel {
     }
 
     pub fn follow_pin(&mut self, doc: &Document, part: Option<&str>, pin: Option<PinId>) {
-        let stay_on_net = self.page == Page::NetDetail || part.is_none();
         self.show_part_pins(doc, part, pin);
-        if stay_on_net && let Some(id) = pin {
+        if let Some(id) = pin {
             let name = &doc.board.pins[id].net_name;
             if doc.board.nets.contains_key(name) {
                 self.enter_net(doc, name, Some(id));
@@ -364,7 +363,7 @@ impl SidePanel {
             self.selected_part_row,
             None,
             false,
-            |painter, row, cells| {
+            |painter, row, cells, _| {
                 let part = &doc.board.parts[&self.part_rows[row]];
                 cell(
                     painter,
@@ -423,7 +422,7 @@ impl SidePanel {
             self.selected_net_row,
             None,
             false,
-            |painter, row, cells| {
+            |painter, row, cells, _| {
                 let net = &doc.board.nets[&self.net_rows[row]];
                 let upper = net.name.to_uppercase();
                 let color = if upper == "GND" || upper == "GROUND" {
@@ -524,7 +523,7 @@ impl SidePanel {
             self.active_pin_row,
             scroll,
             true,
-            |painter, row, cells| {
+            |painter, row, cells, _| {
                 let pin = &doc.board.pins[pins[row]];
                 cell(
                     painter,
@@ -593,7 +592,7 @@ impl SidePanel {
             self.selected_net_pin_row,
             self.scroll_net_to.take(),
             true,
-            |painter, row, cells| {
+            |painter, row, cells, response| {
                 let pin = &doc.board.pins[net.pins[row]];
                 let side = match pin.layer {
                     boardviewer::models::Layer::Top => "T",
@@ -636,6 +635,9 @@ impl SidePanel {
                             .join(" · ")
                     })
                     .unwrap_or_default();
+                if !info.is_empty() {
+                    response.clone().on_hover_text(&info);
+                }
                 cell(
                     painter,
                     cells[3],
@@ -727,7 +729,7 @@ fn table(
     selected: Option<usize>,
     scroll_to: Option<usize>,
     alternate: bool,
-    mut paint_row: impl FnMut(&egui::Painter, usize, &[Rect]),
+    mut paint_row: impl FnMut(&egui::Painter, usize, &[Rect], &egui::Response),
 ) -> Option<usize> {
     let outer = ui.available_rect_before_wrap();
     ui.painter().rect(
@@ -832,7 +834,7 @@ fn table(
                         Stroke::new(1.0, TABLE_GRID),
                     );
                 }
-                paint_row(p, row, &cells);
+                paint_row(p, row, &cells, &response);
                 if response.clicked() {
                     clicked = Some(row);
                 }
@@ -919,6 +921,41 @@ fn back_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_real_pin_pick_automatically_enters_its_net() {
+        use boardviewer::models::Pin;
+
+        let mut board = Board::new("sample", "sample");
+        for (part, number, name) in [
+            ("UX3", "1", "CLK"),
+            ("UX3", "2", "DATA"),
+            ("UX3", "3", ""),
+            ("R1", "1", "DATA"),
+        ] {
+            let mut pin = Pin::new(part, number, 0.0, 0.0);
+            pin.net_name = name.to_owned();
+            board.add_pin(pin);
+        }
+        let doc = Document::prepare(board);
+        let mut side = SidePanel::new(&doc);
+        side.show_part_pins(&doc, Some("UX3"), None);
+        assert_eq!(side.page, Page::PartDetail);
+        side.follow_pin(&doc, Some("UX3"), Some(1));
+        assert_eq!(side.page, Page::NetDetail);
+        assert_eq!(side.current_net.as_deref(), Some("DATA"));
+        assert_eq!(
+            doc.board.nets["DATA"].pins[side.selected_net_pin_row.unwrap()],
+            1
+        );
+        side.follow_pin(&doc, Some("R1"), Some(3));
+        assert_eq!(side.selected_net_pin_row, Some(1));
+        side.follow_pin(&doc, Some("UX3"), Some(2));
+        assert_eq!(side.page, Page::PartDetail);
+        assert_eq!(side.current_net, None);
+        side.follow_pin(&doc, None, None);
+        assert_eq!(side.page, Page::Tabs);
+    }
 
     #[test]
     fn contextual_tabs_count_the_whole_net_and_restore_the_exact_pin() {
