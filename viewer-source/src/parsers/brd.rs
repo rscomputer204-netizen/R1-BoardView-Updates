@@ -68,12 +68,42 @@ struct QuantaPart {
     pin_offset: i128,
 }
 
+type RawPin = (f64, f64, i128, i128);
+
+/// Some BRDOUT writers emit side-0 pads in the opposite Y frame from the
+/// owning component. Require unanimous box evidence among those pads;
+/// never guess from the connector's name, size or apparent aspect ratio.
+fn reflected_neutral_pads(part: &Part, pins: &[RawPin], axis_sum: f64) -> bool {
+    const EPS: f64 = 2.0; // Quantized integer coordinates can differ by a unit.
+    if !part.has_bbox() || !axis_sum.is_finite() {
+        return false;
+    }
+    let inside = |x: f64, y: f64| {
+        x >= part.min_x - EPS
+            && x <= part.max_x + EPS
+            && y >= part.min_y - EPS
+            && y <= part.max_y + EPS
+    };
+    let mut evidence = false;
+    for &(x, y, _, side) in pins {
+        if side == 0 {
+            if !inside(x, axis_sum - y) {
+                return false;
+            }
+            evidence |= !inside(x, y);
+        } else if !inside(x, y) {
+            return false; // Not a reliable owner box / not just a neutral-pad issue.
+        }
+    }
+    evidence
+}
+
 fn parse_quanta(lines: &[&str], board: &mut Board) -> Result<(), String> {
     let mut section = "";
     let mut outline = Vec::new();
     let mut nets: HashMap<i128, String> = HashMap::new();
     let mut parts: Vec<QuantaPart> = Vec::new();
-    let mut pins: Vec<(f64, f64, i128, Layer)> = Vec::new();
+    let mut pins: Vec<RawPin> = Vec::new();
     let mut nails: Vec<(String, f64, f64, i128, Layer)> = Vec::new();
     for line in lines {
         let line = strip(line);
@@ -109,7 +139,9 @@ fn parse_quanta(lines: &[&str], board: &mut Board) -> Result<(), String> {
                     int(t[6]),
                 ) {
                     let mut part = Part::new(t[0], layer_of(layer));
-                    (part.min_x, part.min_y, part.max_x, part.max_y) = (x1, y1, x2, y2);
+                    (part.min_x, part.min_y, part.max_x, part.max_y) =
+                        (x1.min(x2), y1.min(y2), x1.max(x2), y1.max(y2));
+                    part.source_box = Some([part.min_x, part.min_y, part.max_x, part.max_y]);
                     parts.push(QuantaPart {
                         part,
                         pin_offset: offset,
@@ -120,7 +152,7 @@ fn parse_quanta(lines: &[&str], board: &mut Board) -> Result<(), String> {
                 if let (Some(x), Some(y), Some(net), Some(layer)) =
                     (float(t[0]), float(t[1]), int(t[2]), int(t[3]))
                 {
-                    pins.push((x, y, net, layer_of(layer)));
+                    pins.push((x, y, net, layer));
                 }
             }
             "NAILS:" if t.len() >= 5 => {
@@ -134,14 +166,36 @@ fn parse_quanta(lines: &[&str], board: &mut Board) -> Result<(), String> {
         }
     }
     let total = pins.len() as i128;
+    let (y_min, y_max) = outline
+        .iter()
+        .filter(|(x, y)| x.is_finite() && y.is_finite())
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &(_, y)| {
+            (lo.min(y), hi.max(y))
+        });
     for i in 0..parts.len() {
         let name = parts[i].part.name.clone();
         let start = parts[i].pin_offset;
         let end = parts.get(i + 1).map_or(total, |next| next.pin_offset);
+        let owner = &parts[i].part;
+        let mirror = y_min < y_max
+            && start >= 0
+            && end >= start
+            && end <= total
+            && reflected_neutral_pads(owner, &pins[start as usize..end as usize], y_min + y_max);
         board.set_part(parts[i].part.clone());
         let mut index = start;
         while index < end.min(total) {
-            let &(x, y, net, layer) = py_index(&pins, index)?;
+            let &(x, raw_y, net, raw_layer) = py_index(&pins, index)?;
+            let y = if mirror && raw_layer == 0 {
+                y_min + y_max - raw_y
+            } else {
+                raw_y
+            };
+            let layer = if raw_layer == 0 {
+                owner.layer
+            } else {
+                layer_of(raw_layer)
+            };
             let number = (index - start + 1).to_string();
             let net = nets.get(&net).map_or("", String::as_str);
             board.add_pin(Pin::circle(
@@ -283,6 +337,30 @@ fn parse_toptest(lines: &[&str], board: &mut Board) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn neutral_pins_follow_owner_frame_only_with_unambiguous_evidence() {
+        let src = "BRDOUT: 5 1100 1200\n100 200\n1100 200\n1100 1200\n100 1200\n100 200\nNETS: 1\n1 VCC\nPARTS: 3\nJ1 260 1040 200 1000 0 1\nJ2 300 500 320 520 2 1\nJ3 400 600 420 620 4 2\nPINS: 6\n200 1000 1 1\n260 360 1 0\n300 500 1 0\n320 520 1 1\n400 600 1 2\n420 620 1 0\n";
+        let mut board = Board::default();
+        parse_quanta(&splitlines(src), &mut board).unwrap();
+        board.finalize();
+        assert_eq!(
+            (board.parts["J1"].min_y, board.parts["J1"].max_y),
+            (1000., 1040.)
+        );
+        assert_eq!((board.pins[1].x, board.pins[1].y), (260., 1040.));
+        assert_eq!((board.pins[2].y, board.pins[5].y), (500., 620.));
+        assert_eq!(board.pins[5].layer, Layer::Bottom);
+        assert_eq!(board.nets["VCC"].pins.len(), 6);
+        assert_eq!((board.min_y, board.max_y), (150., 1250.));
+        let p = &board.parts["J1"];
+        assert!(!reflected_neutral_pads(
+            p,
+            &[(200., 1000., 1, 0), (260., 360., 1, 0)],
+            1400.
+        ));
+        assert!(!reflected_neutral_pads(p, &[(900., 360., 1, 0)], 1400.));
+    }
 
     #[test]
     fn encoded_header_round_trip_and_toptest_layout() {

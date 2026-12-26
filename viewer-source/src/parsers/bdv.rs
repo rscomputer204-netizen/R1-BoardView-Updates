@@ -154,7 +154,7 @@ mod tests {
         assert_eq!(board.parts.keys().collect::<Vec<_>>(), ["U1", "R1", "C1"]);
         assert_eq!(
             (board.min_x, board.max_x),
-            (20_000.0 - 60.0, 80_000.0 + 60.0)
+            (-50.0, 150_000.0 + 50.0) // fit the outline even when parts occupy only its middle
         );
     }
 }

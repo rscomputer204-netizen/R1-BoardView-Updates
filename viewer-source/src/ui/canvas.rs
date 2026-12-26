@@ -491,13 +491,21 @@ impl BoardCanvas {
 
     fn find_part_at<'a>(&self, doc: &'a Document, (sx, sy): (f64, f64)) -> Option<&'a Part> {
         let (wx, wy) = self.frame(doc).to_world(sx, sy);
-        doc.board.parts.values().find(|p| {
-            p.layer == self.current_layer
-                && p.min_x - 10.0 <= wx
-                && wx <= p.max_x + 10.0
-                && p.min_y - 10.0 <= wy
-                && wy <= p.max_y + 10.0
-        })
+        // Pick the same box that is drawn. For genuine nested footprints the
+        // smaller visible body wins; an enclosing connector must not swallow it.
+        let area = |p: &Part| (p.max_x - p.min_x) * (p.max_y - p.min_y);
+        doc.board
+            .parts
+            .values()
+            .filter(|p| {
+                p.layer == self.current_layer
+                    && p.has_bbox()
+                    && p.min_x <= wx
+                    && wx <= p.max_x
+                    && p.min_y <= wy
+                    && wy <= p.max_y
+            })
+            .min_by(|a, b| area(a).total_cmp(&area(b)))
     }
 
     pub fn hover_text(doc: &Document, id: PinId) -> String {

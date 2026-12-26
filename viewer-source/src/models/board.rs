@@ -2,6 +2,8 @@
 //! Coordinates use f64 like Python floats; parts and nets keep insertion order like Python dicts.
 use indexmap::IndexMap;
 
+mod geometry;
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Layer {
     #[default]
@@ -106,6 +108,8 @@ pub struct Part {
     pub min_y: f64,
     pub max_x: f64,
     pub max_y: f64,
+    /// Explicit component envelope supplied by formats with geometry records.
+    pub source_box: Option<[f64; 4]>,
     pub pins: Vec<PinId>,
     pub part_type: String,
     pub value: String,
@@ -121,20 +125,10 @@ impl Part {
     }
 
     pub fn has_bbox(&self) -> bool {
-        self.min_x != 0.0 || self.max_x != 0.0
-    }
-
-    /// Python `Part.update_bbox`: pin centres plus a 10-unit pad.
-    pub fn update_bbox(&mut self, pins: &[Pin]) {
-        if self.pins.is_empty() {
-            return;
-        }
-        let xs = self.pins.iter().map(|&id| pins[id].x);
-        let ys = self.pins.iter().map(|&id| pins[id].y);
-        self.min_x = py_min_iter(xs.clone()) - 10.0;
-        self.max_x = py_max_iter(xs) + 10.0;
-        self.min_y = py_min_iter(ys.clone()) - 10.0;
-        self.max_y = py_max_iter(ys) + 10.0;
+        [self.min_x, self.min_y, self.max_x, self.max_y]
+            .iter()
+            .all(|v| v.is_finite())
+            && (self.max_x > self.min_x || self.max_y > self.min_y)
     }
 }
 
@@ -257,39 +251,43 @@ impl Board {
         }
     }
 
-    /// Python `Board.compute_bounds`: parts with a bbox, else pins, else outlines, plus 50.
+    /// Fit both the full physical outline and the visible geometry, not just part centres.
     pub fn compute_bounds(&mut self) {
-        let mut xs = Vec::new();
-        let mut ys = Vec::new();
-        if !self.parts.is_empty() {
-            for part in self.parts.values().filter(|p| p.has_bbox()) {
-                xs.extend([part.min_x, part.max_x]);
-                ys.extend([part.min_y, part.max_y]);
+        let mut b = [
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        let mut include = |x: f64, y: f64| {
+            if x.is_finite() && y.is_finite() {
+                b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
             }
-        } else if !self.pins.is_empty() {
-            xs.extend(self.pins.iter().map(|p| p.x));
-            ys.extend(self.pins.iter().map(|p| p.y));
-        } else {
-            for seg in &self.outlines {
-                xs.extend([seg.x1, seg.x2]);
-                ys.extend([seg.y1, seg.y2]);
-            }
+        };
+        for p in self.parts.values().filter(|p| p.has_bbox()) {
+            include(p.min_x, p.min_y);
+            include(p.max_x, p.max_y);
         }
-        if xs.is_empty() {
-            (self.min_x, self.min_y, self.max_x, self.max_y) = (-100.0, -100.0, 100.0, 100.0);
-        } else {
-            self.min_x = py_min_iter(xs.iter().copied()) - 50.0;
-            self.min_y = py_min_iter(ys.iter().copied()) - 50.0;
-            self.max_x = py_max_iter(xs.iter().copied()) + 50.0;
-            self.max_y = py_max_iter(ys.iter().copied()) + 50.0;
+        for pin in &self.pins {
+            include(pin.x, pin.y);
         }
+        for tp in &self.test_points {
+            include(tp.x, tp.y);
+        }
+        for edge in &self.outlines {
+            include(edge.x1, edge.y1);
+            include(edge.x2, edge.y2);
+        }
+        let [x0, y0, x1, y1] = b;
+        (self.min_x, self.min_y, self.max_x, self.max_y) = if x0.is_finite() {
+            (x0 - 50.0, y0 - 50.0, x1 + 50.0, y1 + 50.0)
+        } else {
+            (-100.0, -100.0, 100.0, 100.0)
+        };
     }
 
     pub fn finalize(&mut self) {
-        let pins = &self.pins;
-        for part in self.parts.values_mut() {
-            part.update_bbox(pins);
-        }
+        geometry::fit_part_boxes(self);
         self.compute_bounds();
     }
 }
