@@ -20,6 +20,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Instant;
 
+mod live_demo;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ViewMode {
     Board,
@@ -314,6 +316,7 @@ struct PendingOpen {
 }
 
 pub struct BoardViewerApp {
+    live_demo: Option<live_demo::LiveDemo>,
     updates: crate::ui::update::UpdateUi,
     pending_open: Option<PendingOpen>,
     replace_prompt: Option<(OpenFiles, String)>,
@@ -416,6 +419,7 @@ impl BoardViewerApp {
             })
             .unwrap_or_default();
         Self {
+            live_demo: None,
             updates: crate::ui::update::UpdateUi::on_launch(ctx),
             pending_open: None,
             replace_prompt: None,
@@ -769,6 +773,7 @@ impl BoardViewerApp {
         for path in job.history_paths {
             self.add_recent(&path);
         }
+        self.live_document_changed();
         self.focus_session(ctx, job.front);
     }
 
@@ -856,6 +861,7 @@ impl BoardViewerApp {
             return;
         }
         self.tabs.remove(index - 1);
+        self.live_document_changed();
         if self.current >= index && self.current > 0 {
             self.current = (self.current - 1)
                 .max(if self.tabs.is_empty() { 0 } else { 1 })
@@ -915,6 +921,7 @@ impl BoardViewerApp {
         }
         self.run_board_request(ctx);
         self.finish_open(ctx);
+        self.poll_live_demo(ctx);
     }
 
     /// Put the schematic's text into the Parts / Nets box and search it, like
@@ -1450,7 +1457,10 @@ impl BoardViewerApp {
                 }
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                self.updates.button(ui)
+                self.updates.button(ui);
+                if let Some(demo) = &mut self.live_demo {
+                    demo.toggle(ui);
+                }
             });
         });
     }

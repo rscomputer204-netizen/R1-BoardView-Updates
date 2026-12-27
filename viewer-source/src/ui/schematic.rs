@@ -721,6 +721,18 @@ impl SchematicViewer {
         self.search.zoom_to_match = true;
     }
 
+    pub fn live_search_state(&self) -> serde_json::Value {
+        serde_json::json!({
+            "query": self.search.query,
+            "matches_so_far": self.search.total(),
+            "highlighted_page": self.search.current.map(|(page, _)| page + 1),
+            "visible_page": self.doc.as_ref().map(|_| self.current_page() + 1),
+            "finished": self.doc.is_some() && self.searched_pages() >= self.page_count(),
+            "unreadable_pages": self.text_failed.len(),
+            "zoom_percent": self.zoom_percent()
+        })
+    }
+
     #[cfg(test)]
     pub fn search_query(&self) -> &str {
         &self.search.query

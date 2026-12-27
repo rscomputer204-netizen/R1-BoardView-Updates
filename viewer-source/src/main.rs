@@ -18,6 +18,8 @@ const DISPLAY_NAME: &str = "R1 BoardViewer";
 #[derive(Default)]
 struct Launch {
     board: Option<PathBuf>,
+    live_demo: bool,
+    schematic: Option<PathBuf>,
     renderer: Option<Renderer>,
     snapshot: Option<PathBuf>,
 }
@@ -27,7 +29,15 @@ impl Launch {
         let mut options = Self::default();
         let mut args = args.into_iter();
         while let Some(value) = args.next() {
-            if value == "--renderer" {
+            if value == "--live-demo" {
+                options.live_demo = true;
+            } else if value == "--schematic" {
+                let path = PathBuf::from(args.next().ok_or("Missing schematic PDF path")?);
+                if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
+                    return Err("Expected a PDF for --schematic".into());
+                }
+                options.schematic = Some(path);
+            } else if value == "--renderer" {
                 options.renderer = match args.next().as_deref().and_then(|s| s.to_str()) {
                     Some("wgpu") => Some(Renderer::Wgpu),
                     Some("glow") => Some(Renderer::Glow),
@@ -52,6 +62,12 @@ impl Launch {
             } else {
                 return Err("Usage: BoardViewer [--renderer auto|wgpu|glow] [--snapshot preview.png] [board]".into());
             }
+        }
+        if options.schematic.is_some() && (options.board.is_none() || !options.live_demo) {
+            return Err("--schematic requires a board and --live-demo".into());
+        }
+        if options.live_demo && options.snapshot.is_some() {
+            return Err("Live demo and snapshot modes are separate".into());
         }
         Ok(options)
     }
@@ -183,8 +199,13 @@ fn start(options: &Launch, renderer: Renderer, initialized: &Cell<bool>) -> Resu
                 None => "Renderer: OpenGL".into(),
             };
             let mut viewer = BoardViewerApp::new(&cc.egui_ctx, backend);
-            if let Some(board) = options.board.clone() {
-                viewer.open(&cc.egui_ctx, &board);
+            if options.live_demo { viewer.start_live_demo(&cc.egui_ctx); }
+            if let Some(board) = &options.board {
+                if let Some(pdf) = &options.schematic {
+                    viewer.open_demo_pair(&cc.egui_ctx, board, pdf);
+                } else {
+                    viewer.open(&cc.egui_ctx, board);
+                }
             }
             let snapshot = options.snapshot.clone().map(|path| Snapshot {
                 path,

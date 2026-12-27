@@ -5,7 +5,7 @@ use super::theme::{
     hex, pt, regular, semibold,
 };
 use boardviewer::document::Document;
-use boardviewer::models::{Board, Part, PinId};
+use boardviewer::models::{Board, Net, Part, Pin, PinId};
 use eframe::egui::{
     self, Align2, Color32, FontId, Rect, Sense, Stroke, StrokeKind, TextEdit, Vec2, pos2, vec2,
 };
@@ -37,6 +37,148 @@ const ROW: f32 = 25.0;
 const HEADER: f32 = 26.0;
 const MAX_LIST_ROWS: usize = 1001;
 
+/// A bounded sample for the Info cells, not the actual net list. The table
+/// always retains every pin ID, even for large power and ground nets.
+#[derive(Default)]
+struct NetExamples {
+    name: Option<String>,
+    by_part: Vec<PinId>,
+    first: Vec<PinId>,
+}
+
+impl NetExamples {
+    fn prepare(&mut self, board: &Board, net: &Net) {
+        if self.name.as_deref() == Some(&net.name) {
+            return;
+        }
+        self.name = Some(net.name.clone());
+        self.by_part.clear();
+        self.first.clear();
+        for &id in &net.pins {
+            let pin = &board.pins[id];
+            if pin.part_name.trim().is_empty() || pin.pin_number.trim().is_empty() {
+                continue;
+            }
+            if self.first.len() < 4 {
+                self.first.push(id);
+            }
+            if self.by_part.len() < 4
+                && !self
+                    .by_part
+                    .iter()
+                    .any(|&other| board.pins[other].part_name == pin.part_name)
+            {
+                self.by_part.push(id);
+            }
+            if self.by_part.len() == 4 {
+                break;
+            }
+        }
+    }
+
+    fn row_info(
+        &self,
+        board: &Board,
+        net: &Net,
+        id: PinId,
+        selected: Option<PinId>,
+    ) -> (String, String) {
+        let pin = &board.pins[id];
+        let description = board
+            .parts
+            .get(&pin.part_name)
+            .map(|part| {
+                [part.value.trim(), part.part_type.trim()]
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            })
+            .unwrap_or_default();
+        let endpoint = |p: &Pin| format!("{}.{}", p.part_name, p.pin_number);
+        let named_nc = matches!(
+            net.name.trim().to_ascii_uppercase().as_str(),
+            "NC" | "N/C" | "N.C." | "NO_CONNECT" | "NO CONNECT"
+        );
+        let (short, detail) = if named_nc {
+            (
+                format!("{} · no connect", net.name),
+                "Shared NC labels do not establish an electrical connection.".to_owned(),
+            )
+        } else if net.pins.len() == 1 {
+            (
+                format!("{} · single pin", net.name),
+                "No other pin listed on this net.".to_owned(),
+            )
+        } else {
+            let mut examples = Vec::with_capacity(2);
+            // Prefer the selected endpoint as the reference for other rows.
+            // Membership comes from net.pins, not a guessed physical trace.
+            for other in selected
+                .into_iter()
+                .chain(
+                    self.by_part
+                        .iter()
+                        .copied()
+                        .filter(|&i| board.pins[i].part_name != pin.part_name),
+                )
+                .chain(self.first.iter().copied())
+            {
+                let peer = &board.pins[other];
+                if other == id
+                    || (pin.part_name == peer.part_name && pin.pin_number == peer.pin_number)
+                {
+                    continue;
+                }
+                let label = endpoint(peer);
+                if !examples.contains(&label) {
+                    examples.push(label);
+                }
+                if examples.len() == 2 {
+                    break;
+                }
+            }
+            if examples.is_empty() {
+                (
+                    format!("On {}", net.name),
+                    format!(
+                        "{} pin entries; see RefDes and Pin for all listed endpoints.",
+                        net.pins.len()
+                    ),
+                )
+            } else {
+                let more = if net.pins.len() - 1 > examples.len() {
+                    ", …"
+                } else {
+                    ""
+                };
+                let preview = format!("{}{more}", examples.join(", "));
+                (
+                    format!("↔ {preview}"),
+                    format!(
+                        "Other pins on {}: {preview}\nThe table lists all {} pin entries.",
+                        net.name,
+                        net.pins.len()
+                    ),
+                )
+            }
+        };
+        let mut tip = format!(
+            "{} · {} · {}\n{detail}",
+            endpoint(pin),
+            pin.layer.name(),
+            net.name
+        );
+        if !description.is_empty() {
+            tip.push('\n');
+            tip.push_str(&description);
+            (description, tip)
+        } else {
+            (short, tip)
+        }
+    }
+}
+
 pub struct SidePanel {
     page: Page,
     tab: ListTab,
@@ -53,6 +195,7 @@ pub struct SidePanel {
     active_pin_row: Option<usize>,
     scroll_to_active: bool,
     current_net: Option<String>,
+    net_examples: NetExamples,
     selected_net_pin_row: Option<usize>,
     scroll_net_to: Option<usize>,
     events: Vec<PanelEvent>,
@@ -99,6 +242,7 @@ impl SidePanel {
             active_pin_row: None,
             scroll_to_active: false,
             current_net: None,
+            net_examples: NetExamples::default(),
             selected_net_pin_row: None,
             scroll_net_to: None,
             events: Vec::new(),
@@ -214,6 +358,7 @@ impl SidePanel {
         };
         self.current_net = Some(net_name.to_owned());
         self.page = Page::NetDetail;
+        self.net_examples.prepare(&doc.board, net);
         self.selected_net_pin_row = pin.and_then(|id| net.pins.iter().position(|&p| p == id));
         self.scroll_net_to = self.selected_net_pin_row;
     }
@@ -570,8 +715,23 @@ impl SidePanel {
             ui.checkbox(&mut self.net_preview, "Preview")
                 .on_hover_text("Center the board on a pin when you click its row");
         });
+        let selected_endpoint = self
+            .selected_net_pin_row
+            .and_then(|row| net.pins.get(row))
+            .copied();
+        let summary = if let Some(id) = selected_endpoint {
+            let pin = &doc.board.pins[id];
+            format!(
+                "{}.{} · {} pin entries",
+                pin.part_name,
+                pin.pin_number,
+                net.pins.len()
+            )
+        } else {
+            format!("{} pin entries on this board", net.pins.len())
+        };
         ui.label(
-            egui::RichText::new(format!("{} pin entries on this board", net.pins.len()))
+            egui::RichText::new(summary)
                 .font(regular(11.0))
                 .color(MUTED),
         );
@@ -623,25 +783,14 @@ impl SidePanel {
                     CYAN,
                     Align2::LEFT_CENTER,
                 );
-                let info = doc
-                    .board
-                    .parts
-                    .get(&pin.part_name)
-                    .map(|p| {
-                        [p.value.as_str(), p.part_type.as_str()]
-                            .into_iter()
-                            .filter(|s| !s.is_empty())
-                            .collect::<Vec<_>>()
-                            .join(" · ")
-                    })
-                    .unwrap_or_default();
-                if !info.is_empty() {
-                    response.clone().on_hover_text(&info);
-                }
+                let (info, details) =
+                    self.net_examples
+                        .row_info(&doc.board, net, net.pins[row], selected_endpoint);
+                response.clone().on_hover_text(details);
                 cell(
                     painter,
                     cells[3],
-                    if info.is_empty() { "—" } else { &info },
+                    &info,
                     regular(12.0),
                     theme::TEXT,
                     Align2::LEFT_CENTER,
@@ -921,6 +1070,47 @@ fn back_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn net_info_uses_real_endpoints_preserves_descriptions_and_does_not_wire_nc() {
+        let mut board = Board::new("fixture", "fixture");
+        for (part, number, net_name) in [
+            ("PR217", "2", "GND"),
+            ("PR302", "2", "GND"),
+            ("UH1", "161", "GND"),
+            ("UH1", "191", "GND"),
+            ("U9", "A1", "CLK"),
+            ("J1", "2", "NC"),
+            ("J1", "4", "NC"),
+        ] {
+            let mut pin = Pin::new(part, number, 0.0, 0.0);
+            pin.net_name = net_name.into();
+            board.add_pin(pin);
+        }
+        board.parts.get_mut("PR217").unwrap().value = "0 Ohm".into();
+        let mut samples = NetExamples::default();
+        let net = &board.nets["GND"];
+        samples.prepare(&board, net);
+        let (label, tip) = samples.row_info(&board, net, 3, Some(3));
+        assert_eq!(label, "↔ PR217.2, PR302.2, …");
+        assert!(tip.contains("UH1.191") && tip.contains("GND"));
+        let (label, _) = samples.row_info(&board, net, 2, Some(3));
+        assert!(label.starts_with("↔ UH1.191"));
+        let (label, tip) = samples.row_info(&board, net, 0, Some(3));
+        assert_eq!(label, "0 Ohm");
+        assert!(tip.contains("UH1.191") && !tip.contains("U9.A1"));
+        let net = &board.nets["CLK"];
+        samples.prepare(&board, net);
+        assert_eq!(
+            samples.row_info(&board, net, 4, Some(4)).0,
+            "CLK · single pin"
+        );
+        let net = &board.nets["NC"];
+        samples.prepare(&board, net);
+        let (label, tip) = samples.row_info(&board, net, 5, Some(6));
+        assert_eq!(label, "NC · no connect");
+        assert!(!tip.contains("J1.4"));
+    }
 
     #[test]
     fn only_a_real_pin_pick_automatically_enters_its_net() {
