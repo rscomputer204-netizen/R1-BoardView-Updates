@@ -2,18 +2,18 @@
   "schema": 1,
   "software_name": "R1 BoardView",
   "target": "windows-x86_64",
-  "current_version": "0.3.17",
-  "latest_version": "0.3.18",
-  "release_date": "2026-12-27T07:12:29Z",
-  "changelog": "azxcvbnm,",
+  "current_version": "0.3.18",
+  "latest_version": "0.3.20",
+  "release_date": "2026-12-30T15:49:53Z",
+  "changelog": "kjghf",
   "updated_files": [
     "BoardViewer.exe"
   ],
   "deleted_files": [],
   "files": {
     "BoardViewer.exe": {
-      "sha256": "3a6ee6bb69021b69fc242e63de81f622c99719fe0c4551c8adf21c02139169b8",
-      "bytes": 26744320
+      "sha256": "215c31ddcfd9b02bc4421c5bd99736f9d90313128d81ee5ec243766347111450",
+      "bytes": 27175424
     },
     "THIRD_PARTY_NOTICES.md": {
       "sha256": "8e287690c554cfb9fb22c9b304a2a70ca1817015b9d34f4b218cd13c4e6b61c5",

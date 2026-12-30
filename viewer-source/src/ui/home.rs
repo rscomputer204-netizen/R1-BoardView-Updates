@@ -401,7 +401,9 @@ impl Home {
             let size = texture.size_vec2();
             let scale = (right.width() / size.x).min(right.height() / size.y);
             let image = Rect::from_center_size(right.center(), size * scale);
-            let tint = Color32::from_white_alpha((0.15 * 255.0) as u8);
+            // The artwork already has a transparent backdrop. Keep its cyan
+            // traces readable on the dark home screen, without eclipsing the list.
+            let tint = Color32::from_white_alpha(150);
             ui.painter().image(
                 texture.id(),
                 image,
