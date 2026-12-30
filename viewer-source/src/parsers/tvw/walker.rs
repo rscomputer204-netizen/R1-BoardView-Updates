@@ -444,6 +444,44 @@ fn read_pins(buf: &[u8], off: usize, region_end: usize) -> (Vec<PinRecord>, usiz
     }
 }
 
+/// On the outer copper layers a second pad-like list can follow the primary
+/// one. Component references index the primary list, not a later list whose
+/// entries happen to have the same layout. Find its complete, framed record
+/// sequence near the start of this layer, before attempting generic recovery.
+fn primary_pad_section(buf: &[u8], body: usize, end: usize) -> Option<PinSection> {
+    const PREAMBLE: [u8; 12] = [1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0];
+    let region = buf.get(body..end)?;
+    let apertures = u32_at(region, 0)?;
+    if !(1..=1_000_000).contains(&apertures) {
+        return None;
+    }
+    let search = &region[..region.len().min(262_144)];
+    for i in memmem::find_iter(search, &PREAMBLE) {
+        let header = body + i + 8;
+        if header + 12 > end {
+            break;
+        }
+        let count = u32_at(buf, header + 4)? as usize;
+        if !(1..=200_000).contains(&count)
+            || u32_at(buf, header + 8) != Some(2)
+            || end.saturating_sub(header + 12) < count * 19
+        {
+            continue;
+        }
+        if let Some((pins, after, declared)) = try_walk_pins_at(buf, header, end)
+            && pins.len() == declared
+        {
+            return Some(PinSection {
+                offset: header,
+                pins,
+                end: after,
+                declared,
+            });
+        }
+    }
+    None
+}
+
 // === Sections after the pin block (cursor only) ===
 
 fn read_lines(buf: &[u8], mut off: usize, region_end: usize) -> usize {
@@ -850,6 +888,20 @@ fn is_refdes(body: &[u8]) -> bool {
         && body[letters..].iter().all(u8::is_ascii_digit)
 }
 
+/// A pin name, BOM reference or net label may also look like a placement when
+/// followed by several plausible coordinates. In the framed placement layout,
+/// a fixed-size prefix is followed by a tagged Pascal string for the value.
+fn has_placement_frame(buf: &[u8], start: usize) -> bool {
+    let Some(&name_len) = buf.get(start) else {
+        return false;
+    };
+    let tag = start + 1 + usize::from(name_len) + 44;
+    let Some(&len) = buf.get(tag + 1) else {
+        return false;
+    };
+    buf[tag] == 1 && tag + 2 + usize::from(len) <= buf.len()
+}
+
 fn scan_component_records(buf: &[u8]) -> Vec<ComponentRecord> {
     let n = buf.len();
     let mut candidates = Vec::new();
@@ -885,6 +937,23 @@ fn scan_component_records(buf: &[u8]) -> Vec<ComponentRecord> {
             continue;
         }
         candidates.push(i);
+    }
+    // Reject lookalikes before splitting records: a false boundary can also
+    // truncate the real component's pin list. Leave older unframed inputs on
+    // the existing recovery path when this layout is not established.
+    // Count distinct designators, not occurrences: a BOM can repeat a part
+    // many times without supplying even one additional placement.
+    let mut names = std::collections::HashSet::new();
+    let mut framed_names = std::collections::HashSet::new();
+    for &i in &candidates {
+        let name = &buf[i + 1..i + 1 + usize::from(buf[i])];
+        names.insert(name);
+        if has_placement_frame(buf, i) {
+            framed_names.insert(name);
+        }
+    }
+    if !names.is_empty() && framed_names.len() * 3 >= names.len() * 2 {
+        candidates.retain(|&i| has_placement_frame(buf, i));
     }
     let mut components = Vec::new();
     for (index, &start) in candidates.iter().enumerate() {
@@ -1035,13 +1104,22 @@ pub fn parse(raw: &[u8]) -> Result<TvwFile, String> {
             last_off = off;
             continue;
         }
-        let (apertures, after_dcodes) = read_dcodes(raw, body_start, body_end);
+        let primary = matches!(layer.name.to_ascii_uppercase().as_str(), "TOP" | "BOTTOM")
+            .then(|| primary_pad_section(raw, body_start, body_end))
+            .flatten();
+        let (apertures, after_dcodes) = match &primary {
+            Some(section) => (1, section.offset - 8),
+            None => read_dcodes(raw, body_start, body_end),
+        };
         let (a, b, after_b) = match (i32_at(raw, after_dcodes), i32_at(raw, after_dcodes + 4)) {
             (Some(a), Some(b)) if after_dcodes + 8 <= body_end => (a, b, after_dcodes + 8),
             _ => (0, 0, after_dcodes),
         };
         if apertures > 0 || a > 0 || b > 0 {
-            let (pins, after_pins, declared) = read_pins(raw, after_b, body_end);
+            let (pins, after_pins, declared) = match primary {
+                Some(section) => (section.pins, section.end, section.declared),
+                None => read_pins(raw, after_b, body_end),
+            };
             let complete = declared > 0 && pins.len() == declared;
             layer.pins = pins;
             if complete {
@@ -1077,6 +1155,74 @@ pub fn parse(raw: &[u8]) -> Result<TvwFile, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn framed_pads(xs: &[i32]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for word in [1u32, 0, 1, xs.len() as u32, 2] {
+            bytes.extend(word.to_le_bytes());
+        }
+        for x in xs {
+            bytes.extend(8u32.to_le_bytes());
+            bytes.extend(1u32.to_le_bytes());
+            bytes.extend(x.to_le_bytes());
+            bytes.extend(500i32.to_le_bytes());
+            bytes.extend([0u8; 3]);
+        }
+        bytes
+    }
+
+    #[test]
+    fn uses_first_complete_outer_layer_table_not_larger_secondary_table() {
+        let mut layer = 3u32.to_le_bytes().to_vec();
+        layer.extend([0x55; 12]);
+        layer.extend(framed_pads(&[400, 520]));
+        layer.extend([0xff; 19]);
+        layer.extend(framed_pads(&[10000, 9000, 8000]));
+        let section = primary_pad_section(&layer, 0, layer.len()).unwrap();
+        assert_eq!(section.declared, 2);
+        assert_eq!((section.pins[0].x, section.pins[1].x), (400, 520));
+    }
+
+    #[test]
+    fn primary_table_must_fit_entirely_in_current_layer() {
+        let mut bytes = 2u32.to_le_bytes().to_vec();
+        bytes.extend(framed_pads(&[120, 240]));
+        for end in 0..bytes.len() {
+            assert!(primary_pad_section(&bytes, 0, end).is_none());
+        }
+        assert!(primary_pad_section(&bytes, 0, bytes.len()).is_some());
+        bytes[20..24].copy_from_slice(&9u32.to_le_bytes());
+        assert!(primary_pad_section(&bytes, 0, bytes.len()).is_none());
+    }
+
+    #[test]
+    fn pin_names_with_plausible_coordinates_are_not_component_records() {
+        fn placement(name: &[u8], tag: u8) -> Vec<u8> {
+            let mut v = vec![name.len() as u8];
+            v.extend(name);
+            for word in [100i32, 200, 400, 500, 250, 350, 0, 1] {
+                v.extend(word.to_le_bytes());
+            }
+            v.extend([0; 12]);
+            v.extend([tag, 0]);
+            v.extend([0; 32]);
+            v
+        }
+        let mut data = placement(b"U1", 1);
+        for _ in 0..8 {
+            data.extend(placement(b"A12", 255));
+        }
+        data.extend(placement(b"C7", 1));
+        let names: Vec<_> = scan_component_records(&data)
+            .into_iter()
+            .map(|r| r.refdes)
+            .collect();
+        assert_eq!(names, ["U1", "C7"]);
+        assert_eq!(
+            scan_component_records(&placement(b"A12", 1))[0].refdes,
+            "A12"
+        );
+    }
 
     #[test]
     fn refdes_pattern_and_pin_walk() {
